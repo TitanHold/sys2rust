@@ -11,7 +11,9 @@ use crate::backend::{
 };
 use crate::parsers::{
     decode_startup_approved, encode_startup_approved, parse_appx_manifest_xml, parse_desktop_icons_ini,
-    parse_tray_notify_stream, rot13_str, serialize_desktop_icons_ini, validate_privacy_categories,
+    parse_tray_notify_stream, resolve_desktop_profile_path, rot13_str, serialize_desktop_icons_ini,
+    validate_clsid_braced, validate_file_extension, validate_menu_key_targets, validate_openwith_app,
+    validate_privacy_categories, validate_url_protocol,
 };
 
 #[derive(Debug, Default)]
@@ -427,6 +429,7 @@ impl ShellBackend for SyntheticShellBackend {
     }
 
     fn toggle_shellex(&self, clsid: &str, enable: bool, dry_run: bool) -> Sys2RustResult<String> {
+        let clsid = validate_clsid_braced(clsid)?;
         let mut st = self.state.lock().unwrap();
         let Some(item) = st.shellex.iter_mut().find(|s| s.clsid.eq_ignore_ascii_case(clsid)) else {
             return Err(Sys2RustError::NotFound(format!("shell extension '{clsid}'")));
@@ -439,8 +442,14 @@ impl ShellBackend for SyntheticShellBackend {
     }
 
     fn toggle_menu(&self, menu_key: &str, enable: bool, dry_run: bool) -> Sys2RustResult<String> {
+        let candidates = validate_menu_key_targets(menu_key)?;
         let mut st = self.state.lock().unwrap();
-        let Some(item) = st.menus.iter_mut().find(|m| m.menu_key.eq_ignore_ascii_case(menu_key)) else {
+        let Some(item) = st.menus.iter_mut().find(|m| {
+            m.menu_key.eq_ignore_ascii_case(menu_key)
+                || candidates
+                    .iter()
+                    .any(|c| m.registry_key.eq_ignore_ascii_case(&format!(r"HKCR\{c}")))
+        }) else {
             return Err(Sys2RustError::NotFound(format!("menu '{menu_key}'")));
         };
         if dry_run {
@@ -451,6 +460,7 @@ impl ShellBackend for SyntheticShellBackend {
     }
 
     fn toggle_menu_new(&self, extension: &str, enable: bool, dry_run: bool) -> Sys2RustResult<String> {
+        let extension = validate_file_extension(extension)?;
         let mut st = self.state.lock().unwrap();
         let Some(item) = st
             .menu_new
@@ -467,6 +477,7 @@ impl ShellBackend for SyntheticShellBackend {
     }
 
     fn edit_filetype(&self, extension: &str, description: &str, dry_run: bool) -> Sys2RustResult<String> {
+        let extension = validate_file_extension(extension)?;
         let mut st = self.state.lock().unwrap();
         let Some(item) = st
             .filetypes
@@ -485,6 +496,7 @@ impl ShellBackend for SyntheticShellBackend {
     }
 
     fn toggle_openwith(&self, app_name: &str, enable: bool, dry_run: bool) -> Sys2RustResult<String> {
+        let app_name = validate_openwith_app(app_name)?;
         let mut st = self.state.lock().unwrap();
         let Some(item) = st
             .openwith
@@ -518,6 +530,7 @@ impl ShellBackend for SyntheticShellBackend {
     }
 
     fn toggle_url_proto(&self, protocol: &str, enable: bool, dry_run: bool) -> Sys2RustResult<String> {
+        let protocol = validate_url_protocol(protocol)?;
         let mut st = self.state.lock().unwrap();
         let Some(item) = st
             .url_proto
@@ -585,6 +598,7 @@ impl ShellBackend for SyntheticShellBackend {
     }
 
     fn restore_desktop_icons(&self, profile: &str, dry_run: bool) -> Sys2RustResult<String> {
+        let _ = resolve_desktop_profile_path(profile)?;
         let icons = self.state.lock().unwrap().desktop_icons.clone();
         let ini = serialize_desktop_icons_ini(profile, &icons);
         if dry_run {

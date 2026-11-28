@@ -34,6 +34,10 @@ struct Cli {
     #[arg(short = 'y', long, global = true)]
     allow_mutating: bool,
 
+    /// Permit dry-run previews of mutating actions while blocking live mutations (overrides -y/--allow-mutating)
+    #[arg(long, global = true)]
+    dry_run_only: bool,
+
     /// Explicit destructive confirmation required by MCP/action policy gates
     #[arg(long, global = true)]
     confirm_destructive: bool,
@@ -318,7 +322,7 @@ fn build_config(cli: &Cli) -> Sys2RustConfig {
     };
     Sys2RustConfig {
         pid_filter: cli.pid,
-        allow_mutating: cli.allow_mutating,
+        allow_mutating: cli.allow_mutating && !cli.dry_run_only,
         offline_fixture_dir,
         ..Sys2RustConfig::default()
     }
@@ -524,11 +528,7 @@ fn run_cli(cli: Cli) -> Result<()> {
         }
         Commands::Mcp(args) => {
             let allow = cli.allow_mutating || args.allow_mutating;
-            let policy = if allow {
-                PolicyMode::AllowMutating
-            } else {
-                PolicyMode::ReadOnlyOnly
-            };
+            let policy = PolicyMode::from_flags(allow, cli.dry_run_only);
             if args.tools {
                 println!("{}", print_tools_manifest_json(policy, &cfg)?);
                 return Ok(());
@@ -537,11 +537,7 @@ fn run_cli(cli: Cli) -> Result<()> {
         }
         Commands::Gui(args) => launch_sibling_gui(args.iced),
         Commands::Action(args) => {
-            let policy = if cli.allow_mutating {
-                PolicyMode::AllowMutating
-            } else {
-                PolicyMode::ReadOnlyOnly
-            };
+            let policy = PolicyMode::from_flags(cli.allow_mutating, cli.dry_run_only);
             let reg = build_sys2rust_registry(policy, &cfg);
             let mut val: serde_json::Value =
                 serde_json::from_str(&args.args).context("invalid JSON passed to --args")?;
@@ -688,5 +684,37 @@ mod tests {
         ])
         .unwrap();
         run_cli(allowed).unwrap();
+
+        // --dry-run-only permits dry-run previews without -y or --confirm-destructive
+        let preview_only = Cli::try_parse_from([
+            "sys2rust",
+            "--dry-run-only",
+            "--dry-run",
+            "--offline",
+            "action",
+            "--id",
+            "shell_startup_toggle",
+            "--args",
+            r#"{"entry_name":"SecurityHealth","enable":false}"#,
+        ])
+        .unwrap();
+        run_cli(preview_only).unwrap();
+
+        // --dry-run-only overrides -y --confirm-destructive when --dry-run is not set
+        let blocked_live = Cli::try_parse_from([
+            "sys2rust",
+            "--dry-run-only",
+            "-y",
+            "--confirm-destructive",
+            "--offline",
+            "action",
+            "--id",
+            "shell_startup_toggle",
+            "--args",
+            r#"{"entry_name":"SecurityHealth","enable":false}"#,
+        ])
+        .unwrap();
+        let err_live = run_cli(blocked_live).unwrap_err();
+        assert!(err_live.to_string().contains("-32003"));
     }
 }

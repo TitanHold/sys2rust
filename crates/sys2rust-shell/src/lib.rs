@@ -18,7 +18,7 @@ pub use backend::{
     ShellMenuItem, ShellNewItem, StartupItem, TrayIconItem, UninstallItem, UrlProtoItem,
 };
 pub use mock::SyntheticShellBackend;
-pub use providers::{all_shell_actions, all_shell_providers};
+pub use providers::{all_shell_actions, all_shell_actions_with_rollback, all_shell_providers};
 
 pub fn default_shell_backend(cfg: Sys2RustConfig) -> Arc<dyn ShellBackend> {
     if cfg.offline_fixture_dir.is_some() {

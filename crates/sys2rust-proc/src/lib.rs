@@ -18,7 +18,7 @@ pub use backend::{
     query_with_timeout,
 };
 pub use mock::MockProcBackend;
-pub use providers::{all_proc_actions, all_proc_providers};
+pub use providers::{all_proc_actions, all_proc_actions_with_rollback, all_proc_providers};
 
 pub fn default_proc_backend(cfg: Sys2RustConfig) -> Arc<dyn ProcBackend> {
     if cfg.offline_fixture_dir.is_some() {

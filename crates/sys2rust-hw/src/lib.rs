@@ -17,7 +17,7 @@ pub use backend::{
     SpecialFolderEntry, TaskEntry, TimeZoneEntry, WmiRowEntry,
 };
 pub use mock::MockHwBackend;
-pub use providers::{all_hw_actions, all_hw_providers};
+pub use providers::{all_hw_actions, all_hw_actions_with_rollback, all_hw_providers};
 
 pub fn default_hw_backend(cfg: Sys2RustConfig) -> Arc<dyn HwBackend> {
     if cfg.offline_fixture_dir.is_some() {

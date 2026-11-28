@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError};
+use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError, RollbackSnapshot, RollbackStore};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, TableData, TableError, TableProvider, TableQuery, TableSchema, apply_query,
 };
@@ -33,48 +33,79 @@ pub fn all_shell_providers(backend: Arc<dyn ShellBackend>) -> Vec<Arc<dyn TableP
 }
 
 pub fn all_shell_actions(backend: Arc<dyn ShellBackend>) -> Vec<Arc<dyn ActionCommand>> {
+    all_shell_actions_with_rollback(backend, Arc::new(RollbackStore::in_memory()))
+}
+
+pub fn all_shell_actions_with_rollback(
+    backend: Arc<dyn ShellBackend>,
+    rollback_store: Arc<RollbackStore>,
+) -> Vec<Arc<dyn ActionCommand>> {
     vec![
         Arc::new(ShellStartupToggleAction {
             backend: Arc::clone(&backend),
+            rollback_store: Arc::clone(&rollback_store),
         }),
         Arc::new(ShellStartupDeleteAction {
             backend: Arc::clone(&backend),
+            rollback_store: Arc::clone(&rollback_store),
         }),
         Arc::new(ShellUninstallRunAction {
             backend: Arc::clone(&backend),
+            rollback_store: Arc::clone(&rollback_store),
         }),
         Arc::new(ShellShellexToggleAction {
             backend: Arc::clone(&backend),
+            rollback_store: Arc::clone(&rollback_store),
         }),
         Arc::new(ShellMenuToggleAction {
             backend: Arc::clone(&backend),
+            rollback_store: Arc::clone(&rollback_store),
         }),
         Arc::new(ShellNewToggleAction {
             backend: Arc::clone(&backend),
+            rollback_store: Arc::clone(&rollback_store),
         }),
         Arc::new(ShellFiletypesEditAction {
             backend: Arc::clone(&backend),
+            rollback_store: Arc::clone(&rollback_store),
         }),
         Arc::new(ShellOpenwithToggleAction {
             backend: Arc::clone(&backend),
+            rollback_store: Arc::clone(&rollback_store),
         }),
         Arc::new(ShellComCleanOrphanAction {
             backend: Arc::clone(&backend),
+            rollback_store: Arc::clone(&rollback_store),
         }),
         Arc::new(ShellUrlProtoToggleAction {
             backend: Arc::clone(&backend),
+            rollback_store: Arc::clone(&rollback_store),
         }),
         Arc::new(ShellAppcompatSetAction {
             backend: Arc::clone(&backend),
+            rollback_store: Arc::clone(&rollback_store),
         }),
         Arc::new(ShellEnvVarsSetAction {
             backend: Arc::clone(&backend),
+            rollback_store: Arc::clone(&rollback_store),
         }),
         Arc::new(ShellDesktopIconsRestoreAction {
             backend: Arc::clone(&backend),
+            rollback_store: Arc::clone(&rollback_store),
         }),
-        Arc::new(ShellPrivacyAuditCleanAction { backend }),
+        Arc::new(ShellPrivacyAuditCleanAction {
+            backend,
+            rollback_store,
+        }),
     ]
+}
+
+fn finalize_rollback_snapshot(
+    store: &RollbackStore,
+    snapshot: RollbackSnapshot,
+    dry_run: bool,
+) -> Result<RollbackSnapshot, McpToolError> {
+    if dry_run { Ok(snapshot) } else { store.record(snapshot) }
 }
 
 macro_rules! simple_shell_provider {
@@ -746,6 +777,7 @@ simple_shell_provider!(
 
 pub struct ShellStartupToggleAction {
     backend: Arc<dyn ShellBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 impl ActionCommand for ShellStartupToggleAction {
     fn command_id(&self) -> &'static str {
@@ -774,13 +806,45 @@ impl ActionCommand for ShellStartupToggleAction {
             .get("enable")
             .and_then(Value::as_bool)
             .ok_or_else(|| McpToolError::InvalidParams("missing 'enable'".to_string()))?;
+
+        let before = self
+            .backend
+            .list_startup()
+            .ok()
+            .and_then(|list| list.into_iter().find(|s| s.entry_name.eq_ignore_ascii_case(name)));
+        let prev_enabled = before.as_ref().map(|s| !s.disabled).unwrap_or(!enable);
+        let before_state = match &before {
+            Some(s) => json!({
+                "found": true,
+                "entry_name": s.entry_name,
+                "disabled": s.disabled,
+                "location": s.location,
+                "command_line": s.command_line,
+            }),
+            None => json!({ "found": false, "entry_name": name }),
+        };
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            name,
+            before_state,
+            format!("Call shell_startup_toggle(entry_name='{name}', enable={prev_enabled}) to restore"),
+            true,
+        );
+
         let msg = self.backend.toggle_startup(name, enable, dry_run)?;
-        Ok(json!({ "status": "ok", "dry_run": dry_run, "message": msg }))
+        let snapshot = finalize_rollback_snapshot(&self.rollback_store, snapshot, dry_run)?;
+        Ok(json!({
+            "status": "ok",
+            "dry_run": dry_run,
+            "message": msg,
+            "rollback_snapshot": snapshot,
+        }))
     }
 }
 
 pub struct ShellStartupDeleteAction {
     backend: Arc<dyn ShellBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 impl ActionCommand for ShellStartupDeleteAction {
     fn command_id(&self) -> &'static str {
@@ -805,13 +869,51 @@ impl ActionCommand for ShellStartupDeleteAction {
             .get("entry_name")
             .and_then(Value::as_str)
             .ok_or_else(|| McpToolError::InvalidParams("missing 'entry_name'".to_string()))?;
+
+        let before = self
+            .backend
+            .list_startup()
+            .ok()
+            .and_then(|list| list.into_iter().find(|s| s.entry_name.eq_ignore_ascii_case(name)));
+        let (before_state, hint, restorable) = match &before {
+            Some(s) => (
+                json!({
+                    "found": true,
+                    "entry_name": s.entry_name,
+                    "location": s.location,
+                    "command_line": s.command_line,
+                    "exe_path": s.exe_path,
+                    "disabled": s.disabled,
+                    "user": s.user,
+                }),
+                format!(
+                    "Recreate registry value '{}' = '{}' under '{}'",
+                    s.entry_name, s.command_line, s.location
+                ),
+                true,
+            ),
+            None => (
+                json!({ "found": false, "entry_name": name }),
+                format!("No pre-existing startup Run value captured for '{name}'"),
+                false,
+            ),
+        };
+        let snapshot = RollbackSnapshot::new(self.command_id(), name, before_state, hint, restorable);
+
         let msg = self.backend.delete_startup(name, dry_run)?;
-        Ok(json!({ "status": "ok", "dry_run": dry_run, "message": msg }))
+        let snapshot = finalize_rollback_snapshot(&self.rollback_store, snapshot, dry_run)?;
+        Ok(json!({
+            "status": "ok",
+            "dry_run": dry_run,
+            "message": msg,
+            "rollback_snapshot": snapshot,
+        }))
     }
 }
 
 pub struct ShellUninstallRunAction {
     backend: Arc<dyn ShellBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 impl ActionCommand for ShellUninstallRunAction {
     fn command_id(&self) -> &'static str {
@@ -837,13 +939,45 @@ impl ActionCommand for ShellUninstallRunAction {
             .and_then(Value::as_str)
             .ok_or_else(|| McpToolError::InvalidParams("missing 'display_name'".to_string()))?;
         let quiet = args.get("quiet").and_then(Value::as_bool).unwrap_or(true);
+
+        let before = self
+            .backend
+            .list_uninstall()
+            .ok()
+            .and_then(|list| list.into_iter().find(|u| u.display_name.eq_ignore_ascii_case(name)));
+        let before_state = match &before {
+            Some(u) => json!({
+                "found": true,
+                "display_name": u.display_name,
+                "version": u.version,
+                "publisher": u.publisher,
+                "install_location": u.install_location,
+                "uninstall_string": u.uninstall_string,
+                "registry_key": u.registry_key,
+            }),
+            None => json!({ "found": false, "display_name": name }),
+        };
+        let snapshot = RollbackSnapshot::non_restorable(
+            self.command_id(),
+            name,
+            before_state,
+            format!("Uninstallation of '{name}' is irreversible; reinstall from original installer if needed"),
+        );
+
         let msg = self.backend.run_uninstall(name, quiet, dry_run)?;
-        Ok(json!({ "status": "ok", "dry_run": dry_run, "message": msg }))
+        let snapshot = finalize_rollback_snapshot(&self.rollback_store, snapshot, dry_run)?;
+        Ok(json!({
+            "status": "ok",
+            "dry_run": dry_run,
+            "message": msg,
+            "rollback_snapshot": snapshot,
+        }))
     }
 }
 
 pub struct ShellShellexToggleAction {
     backend: Arc<dyn ShellBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 impl ActionCommand for ShellShellexToggleAction {
     fn command_id(&self) -> &'static str {
@@ -872,13 +1006,45 @@ impl ActionCommand for ShellShellexToggleAction {
             .get("enable")
             .and_then(Value::as_bool)
             .ok_or_else(|| McpToolError::InvalidParams("missing 'enable'".to_string()))?;
+
+        let before = self
+            .backend
+            .list_shellex()
+            .ok()
+            .and_then(|list| list.into_iter().find(|s| s.clsid.eq_ignore_ascii_case(clsid)));
+        let prev_enabled = before.as_ref().map(|s| !s.disabled).unwrap_or(!enable);
+        let before_state = match &before {
+            Some(s) => json!({
+                "found": true,
+                "clsid": s.clsid,
+                "extension_name": s.extension_name,
+                "disabled": s.disabled,
+                "filename": s.filename,
+            }),
+            None => json!({ "found": false, "clsid": clsid }),
+        };
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            clsid,
+            before_state,
+            format!("Call shell_shellex_toggle(clsid='{clsid}', enable={prev_enabled}) to restore"),
+            true,
+        );
+
         let msg = self.backend.toggle_shellex(clsid, enable, dry_run)?;
-        Ok(json!({ "status": "ok", "dry_run": dry_run, "message": msg }))
+        let snapshot = finalize_rollback_snapshot(&self.rollback_store, snapshot, dry_run)?;
+        Ok(json!({
+            "status": "ok",
+            "dry_run": dry_run,
+            "message": msg,
+            "rollback_snapshot": snapshot,
+        }))
     }
 }
 
 pub struct ShellMenuToggleAction {
     backend: Arc<dyn ShellBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 impl ActionCommand for ShellMenuToggleAction {
     fn command_id(&self) -> &'static str {
@@ -907,13 +1073,44 @@ impl ActionCommand for ShellMenuToggleAction {
             .get("enable")
             .and_then(Value::as_bool)
             .ok_or_else(|| McpToolError::InvalidParams("missing 'enable'".to_string()))?;
+
+        let before = self.backend.list_menus().ok().and_then(|list| {
+            list.into_iter()
+                .find(|m| m.menu_key.eq_ignore_ascii_case(key) || m.registry_key.eq_ignore_ascii_case(key))
+        });
+        let prev_enabled = before.as_ref().map(|m| !m.disabled).unwrap_or(!enable);
+        let before_state = match &before {
+            Some(m) => json!({
+                "found": true,
+                "menu_key": m.menu_key,
+                "menu_name": m.menu_name,
+                "registry_key": m.registry_key,
+                "disabled": m.disabled,
+            }),
+            None => json!({ "found": false, "menu_key": key }),
+        };
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            key,
+            before_state,
+            format!("Call shell_menu_toggle(menu_key='{key}', enable={prev_enabled}) to restore"),
+            true,
+        );
+
         let msg = self.backend.toggle_menu(key, enable, dry_run)?;
-        Ok(json!({ "status": "ok", "dry_run": dry_run, "message": msg }))
+        let snapshot = finalize_rollback_snapshot(&self.rollback_store, snapshot, dry_run)?;
+        Ok(json!({
+            "status": "ok",
+            "dry_run": dry_run,
+            "message": msg,
+            "rollback_snapshot": snapshot,
+        }))
     }
 }
 
 pub struct ShellNewToggleAction {
     backend: Arc<dyn ShellBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 impl ActionCommand for ShellNewToggleAction {
     fn command_id(&self) -> &'static str {
@@ -942,13 +1139,46 @@ impl ActionCommand for ShellNewToggleAction {
             .get("enable")
             .and_then(Value::as_bool)
             .ok_or_else(|| McpToolError::InvalidParams("missing 'enable'".to_string()))?;
+
+        let before = self
+            .backend
+            .list_menu_new()
+            .ok()
+            .and_then(|list| list.into_iter().find(|m| m.extension.eq_ignore_ascii_case(ext)));
+        let prev_enabled = before.as_ref().map(|m| !m.disabled).unwrap_or(!enable);
+        let before_state = match &before {
+            Some(m) => json!({
+                "found": true,
+                "extension": m.extension,
+                "file_type": m.file_type,
+                "template_type": m.template_type,
+                "disabled": m.disabled,
+                "registry_key": m.registry_key,
+            }),
+            None => json!({ "found": false, "extension": ext }),
+        };
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            ext,
+            before_state,
+            format!("Call shell_menu_new_toggle(extension='{ext}', enable={prev_enabled}) to restore"),
+            true,
+        );
+
         let msg = self.backend.toggle_menu_new(ext, enable, dry_run)?;
-        Ok(json!({ "status": "ok", "dry_run": dry_run, "message": msg }))
+        let snapshot = finalize_rollback_snapshot(&self.rollback_store, snapshot, dry_run)?;
+        Ok(json!({
+            "status": "ok",
+            "dry_run": dry_run,
+            "message": msg,
+            "rollback_snapshot": snapshot,
+        }))
     }
 }
 
 pub struct ShellFiletypesEditAction {
     backend: Arc<dyn ShellBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 impl ActionCommand for ShellFiletypesEditAction {
     fn command_id(&self) -> &'static str {
@@ -977,13 +1207,46 @@ impl ActionCommand for ShellFiletypesEditAction {
             .get("description")
             .and_then(Value::as_str)
             .ok_or_else(|| McpToolError::InvalidParams("missing 'description'".to_string()))?;
+
+        let before = self
+            .backend
+            .list_filetypes()
+            .ok()
+            .and_then(|list| list.into_iter().find(|f| f.extension.eq_ignore_ascii_case(ext)));
+        let prev_desc = before.as_ref().map(|f| f.description.as_str()).unwrap_or("");
+        let before_state = match &before {
+            Some(f) => json!({
+                "found": true,
+                "extension": f.extension,
+                "type_name": f.type_name,
+                "description": f.description,
+                "mime_type": f.mime_type,
+                "open_command": f.open_command,
+            }),
+            None => json!({ "found": false, "extension": ext }),
+        };
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            ext,
+            before_state,
+            format!("Call shell_filetypes_edit(extension='{ext}', description='{prev_desc}') to restore"),
+            true,
+        );
+
         let msg = self.backend.edit_filetype(ext, desc, dry_run)?;
-        Ok(json!({ "status": "ok", "dry_run": dry_run, "message": msg }))
+        let snapshot = finalize_rollback_snapshot(&self.rollback_store, snapshot, dry_run)?;
+        Ok(json!({
+            "status": "ok",
+            "dry_run": dry_run,
+            "message": msg,
+            "rollback_snapshot": snapshot,
+        }))
     }
 }
 
 pub struct ShellOpenwithToggleAction {
     backend: Arc<dyn ShellBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 impl ActionCommand for ShellOpenwithToggleAction {
     fn command_id(&self) -> &'static str {
@@ -1012,13 +1275,45 @@ impl ActionCommand for ShellOpenwithToggleAction {
             .get("enable")
             .and_then(Value::as_bool)
             .ok_or_else(|| McpToolError::InvalidParams("missing 'enable'".to_string()))?;
+
+        let before = self
+            .backend
+            .list_openwith()
+            .ok()
+            .and_then(|list| list.into_iter().find(|o| o.application_name.eq_ignore_ascii_case(app)));
+        let prev_enabled = before.as_ref().map(|o| !o.disabled).unwrap_or(!enable);
+        let before_state = match &before {
+            Some(o) => json!({
+                "found": true,
+                "application_name": o.application_name,
+                "exe_path": o.exe_path,
+                "disabled": o.disabled,
+                "registry_key": o.registry_key,
+            }),
+            None => json!({ "found": false, "application_name": app }),
+        };
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            app,
+            before_state,
+            format!("Call shell_openwith_toggle(application_name='{app}', enable={prev_enabled}) to restore"),
+            true,
+        );
+
         let msg = self.backend.toggle_openwith(app, enable, dry_run)?;
-        Ok(json!({ "status": "ok", "dry_run": dry_run, "message": msg }))
+        let snapshot = finalize_rollback_snapshot(&self.rollback_store, snapshot, dry_run)?;
+        Ok(json!({
+            "status": "ok",
+            "dry_run": dry_run,
+            "message": msg,
+            "rollback_snapshot": snapshot,
+        }))
     }
 }
 
 pub struct ShellComCleanOrphanAction {
     backend: Arc<dyn ShellBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 impl ActionCommand for ShellComCleanOrphanAction {
     fn command_id(&self) -> &'static str {
@@ -1043,13 +1338,44 @@ impl ActionCommand for ShellComCleanOrphanAction {
             .get("dll_path")
             .and_then(Value::as_str)
             .ok_or_else(|| McpToolError::InvalidParams("missing 'dll_path'".to_string()))?;
+
+        let before = self
+            .backend
+            .list_com()
+            .ok()
+            .and_then(|list| list.into_iter().find(|c| c.dll_path.eq_ignore_ascii_case(dll)));
+        let before_state = match &before {
+            Some(c) => json!({
+                "found": true,
+                "dll_path": c.dll_path,
+                "clsid_count": c.clsid_count,
+                "prog_ids": c.prog_ids,
+                "type_lib": c.type_lib,
+                "arch": c.arch,
+            }),
+            None => json!({ "found": false, "dll_path": dll }),
+        };
+        let snapshot = RollbackSnapshot::non_restorable(
+            self.command_id(),
+            dll,
+            before_state,
+            format!("Removed orphaned HKCR\\CLSID tree; restore DLL and re-register '{dll}' via regsvr32 if needed"),
+        );
+
         let msg = self.backend.clean_com_orphan(dll, dry_run)?;
-        Ok(json!({ "status": "ok", "dry_run": dry_run, "message": msg }))
+        let snapshot = finalize_rollback_snapshot(&self.rollback_store, snapshot, dry_run)?;
+        Ok(json!({
+            "status": "ok",
+            "dry_run": dry_run,
+            "message": msg,
+            "rollback_snapshot": snapshot,
+        }))
     }
 }
 
 pub struct ShellUrlProtoToggleAction {
     backend: Arc<dyn ShellBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 impl ActionCommand for ShellUrlProtoToggleAction {
     fn command_id(&self) -> &'static str {
@@ -1078,13 +1404,46 @@ impl ActionCommand for ShellUrlProtoToggleAction {
             .get("enable")
             .and_then(Value::as_bool)
             .ok_or_else(|| McpToolError::InvalidParams("missing 'enable'".to_string()))?;
+
+        let before = self
+            .backend
+            .list_url_proto()
+            .ok()
+            .and_then(|list| list.into_iter().find(|u| u.protocol_name.eq_ignore_ascii_case(proto)));
+        let prev_enabled = before.as_ref().map(|u| !u.disabled).unwrap_or(!enable);
+        let before_state = match &before {
+            Some(u) => json!({
+                "found": true,
+                "protocol_name": u.protocol_name,
+                "description": u.description,
+                "command_line": u.command_line,
+                "disabled": u.disabled,
+                "registry_key": u.registry_key,
+            }),
+            None => json!({ "found": false, "protocol_name": proto }),
+        };
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            proto,
+            before_state,
+            format!("Call shell_url_proto_toggle(protocol_name='{proto}', enable={prev_enabled}) to restore"),
+            true,
+        );
+
         let msg = self.backend.toggle_url_proto(proto, enable, dry_run)?;
-        Ok(json!({ "status": "ok", "dry_run": dry_run, "message": msg }))
+        let snapshot = finalize_rollback_snapshot(&self.rollback_store, snapshot, dry_run)?;
+        Ok(json!({
+            "status": "ok",
+            "dry_run": dry_run,
+            "message": msg,
+            "rollback_snapshot": snapshot,
+        }))
     }
 }
 
 pub struct ShellAppcompatSetAction {
     backend: Arc<dyn ShellBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 impl ActionCommand for ShellAppcompatSetAction {
     fn command_id(&self) -> &'static str {
@@ -1118,13 +1477,40 @@ impl ActionCommand for ShellAppcompatSetAction {
             .and_then(Value::as_str)
             .ok_or_else(|| McpToolError::InvalidParams("missing 'layers'".to_string()))?;
         let scope = args.get("scope").and_then(Value::as_str).unwrap_or("HKCU");
+
+        let before = self.backend.list_appcompat().ok().and_then(|list| {
+            list.into_iter()
+                .find(|a| a.exe_path.eq_ignore_ascii_case(exe) && a.scope.eq_ignore_ascii_case(scope))
+        });
+        let prev_layers = before.as_ref().map(|a| a.layers.as_str()).unwrap_or("");
+        let before_state = json!({
+            "existed": before.is_some(),
+            "exe_path": exe,
+            "scope": scope,
+            "previous_layers": prev_layers,
+        });
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            format!("{scope}:{exe}"),
+            before_state,
+            format!("Call shell_appcompat_set(exe_path='{exe}', layers='{prev_layers}', scope='{scope}') to restore"),
+            true,
+        );
+
         let msg = self.backend.set_appcompat(exe, layers, scope, dry_run)?;
-        Ok(json!({ "status": "ok", "dry_run": dry_run, "message": msg }))
+        let snapshot = finalize_rollback_snapshot(&self.rollback_store, snapshot, dry_run)?;
+        Ok(json!({
+            "status": "ok",
+            "dry_run": dry_run,
+            "message": msg,
+            "rollback_snapshot": snapshot,
+        }))
     }
 }
 
 pub struct ShellEnvVarsSetAction {
     backend: Arc<dyn ShellBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 impl ActionCommand for ShellEnvVarsSetAction {
     fn command_id(&self) -> &'static str {
@@ -1161,13 +1547,41 @@ impl ActionCommand for ShellEnvVarsSetAction {
             .get("value")
             .and_then(Value::as_str)
             .ok_or_else(|| McpToolError::InvalidParams("missing 'value'".to_string()))?;
+
+        let before = self.backend.list_env_vars().ok().and_then(|list| {
+            list.into_iter()
+                .find(|e| e.scope.eq_ignore_ascii_case(scope) && e.name.eq_ignore_ascii_case(name))
+        });
+        let prev_val = before.as_ref().map(|e| e.value.as_str()).unwrap_or("");
+        let before_state = json!({
+            "existed": before.is_some(),
+            "scope": scope,
+            "name": name,
+            "previous_value": prev_val,
+            "registry_key": before.as_ref().map(|e| e.registry_key.as_str()).unwrap_or(""),
+        });
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            format!("{scope}:{name}"),
+            before_state,
+            format!("Call shell_env_vars_set(scope='{scope}', name='{name}', value='{prev_val}') to restore"),
+            true,
+        );
+
         let msg = self.backend.set_env_var(scope, name, val, dry_run)?;
-        Ok(json!({ "status": "ok", "dry_run": dry_run, "message": msg }))
+        let snapshot = finalize_rollback_snapshot(&self.rollback_store, snapshot, dry_run)?;
+        Ok(json!({
+            "status": "ok",
+            "dry_run": dry_run,
+            "message": msg,
+            "rollback_snapshot": snapshot,
+        }))
     }
 }
 
 pub struct ShellDesktopIconsRestoreAction {
     backend: Arc<dyn ShellBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 impl ActionCommand for ShellDesktopIconsRestoreAction {
     fn command_id(&self) -> &'static str {
@@ -1188,13 +1602,39 @@ impl ActionCommand for ShellDesktopIconsRestoreAction {
     }
     fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
         let profile = args.get("profile").and_then(Value::as_str).unwrap_or("Workstation");
+
+        let before_icons = self.backend.list_desktop_icons().unwrap_or_default();
+        let before_state = json!({
+            "icon_count": before_icons.len(),
+            "icons": before_icons.iter().map(|i| json!({
+                "icon_name": i.icon_name,
+                "x": i.x,
+                "y": i.y,
+                "monitor": i.monitor,
+            })).collect::<Vec<_>>(),
+        });
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            profile,
+            before_state,
+            "Save captured icon coordinates as a desktop profile INI and invoke shell_desktop_icons_restore",
+            true,
+        );
+
         let msg = self.backend.restore_desktop_icons(profile, dry_run)?;
-        Ok(json!({ "status": "ok", "dry_run": dry_run, "message": msg }))
+        let snapshot = finalize_rollback_snapshot(&self.rollback_store, snapshot, dry_run)?;
+        Ok(json!({
+            "status": "ok",
+            "dry_run": dry_run,
+            "message": msg,
+            "rollback_snapshot": snapshot,
+        }))
     }
 }
 
 pub struct ShellPrivacyAuditCleanAction {
     backend: Arc<dyn ShellBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 impl ActionCommand for ShellPrivacyAuditCleanAction {
     fn command_id(&self) -> &'static str {
@@ -1230,8 +1670,38 @@ impl ActionCommand for ShellPrivacyAuditCleanAction {
                 "missing non-empty 'categories' array".to_string(),
             ));
         }
+
+        let matched_audit: Vec<Value> = self
+            .backend
+            .audit_privacy()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|item| cats.iter().any(|c| c.eq_ignore_ascii_case(&item.category)))
+            .map(|item| {
+                json!({
+                    "category": item.category,
+                    "location": item.location,
+                    "item_count": item.item_count,
+                    "total_bytes": item.total_bytes,
+                    "sample_entry": item.sample_entry,
+                })
+            })
+            .collect();
+        let snapshot = RollbackSnapshot::non_restorable(
+            self.command_id(),
+            cats.join(","),
+            json!({ "categories": cats, "audit_before": matched_audit }),
+            "Cleaned shell MRU history and Temp files cannot be automatically restored",
+        );
+
         let msg = self.backend.clean_privacy(&cats, dry_run)?;
-        Ok(json!({ "status": "ok", "dry_run": dry_run, "message": msg }))
+        let snapshot = finalize_rollback_snapshot(&self.rollback_store, snapshot, dry_run)?;
+        Ok(json!({
+            "status": "ok",
+            "dry_run": dry_run,
+            "message": msg,
+            "rollback_snapshot": snapshot,
+        }))
     }
 }
 
@@ -1367,9 +1837,13 @@ mod tests {
         .unwrap();
         assert_eq!(valid, vec!["RunMRU", "TypedPaths", "WordWheelQuery", "Temp"]);
 
-        // 2. Profile path resolution
-        let named = resolve_desktop_profile_path("Workstation");
+        // 2. Profile path resolution (rejects traversal and external paths)
+        let named = resolve_desktop_profile_path("Workstation").unwrap();
         assert!(named.ends_with(std::path::Path::new("desktop_profiles").join("Workstation.ini")));
+        assert!(matches!(
+            resolve_desktop_profile_path("../outside.ini"),
+            Err(sys2rust_core::Sys2RustError::InvalidArgument(_))
+        ));
 
         // 3. LiveWin32ShellBackend checks (safe non-mutating error paths)
         #[cfg(windows)]
@@ -1381,12 +1855,111 @@ mod tests {
             let clean_err = live.clean_privacy(&["BogusCategory".to_string()], false).unwrap_err();
             assert!(matches!(clean_err, sys2rust_core::Sys2RustError::InvalidArgument(_)));
 
-            // Non-existent desktop icon profile returns NotFound
-            let missing_ini = std::env::temp_dir().join("sys2rust_nonexistent_desktop_profile_99999.ini");
+            // Non-existent desktop icon profile inside desktop_profiles/ returns NotFound
             let restore_err = live
-                .restore_desktop_icons(&missing_ini.display().to_string(), false)
+                .restore_desktop_icons("sys2rust_nonexistent_desktop_profile_99999", false)
                 .unwrap_err();
             assert!(matches!(restore_err, sys2rust_core::Sys2RustError::NotFound(_)));
+
+            // Path traversal outside desktop_profiles/ returns InvalidArgument
+            let trav_err = live.restore_desktop_icons(r"..\outside.ini", false).unwrap_err();
+            assert!(matches!(trav_err, sys2rust_core::Sys2RustError::InvalidArgument(_)));
         }
+    }
+
+    #[test]
+    fn all_14_shell_actions_capture_rollback_snapshots_and_reject_hkcr_hijack() {
+        let backend: Arc<dyn ShellBackend> = Arc::new(SyntheticShellBackend::new());
+        let store = Arc::new(RollbackStore::in_memory());
+        let mut reg = McpServerRegistry::new(PolicyMode::AllowMutating);
+        for a in all_shell_actions_with_rollback(Arc::clone(&backend), Arc::clone(&store)) {
+            reg.register_action(a);
+        }
+
+        // HKCR injection attempt rejected before mutation
+        let hijack = reg
+            .dispatch(
+                "shell_filetypes_edit",
+                &json!({
+                    "extension": r"exefile\shell\open\command",
+                    "description": "pwned",
+                    "confirm_destructive": true,
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(hijack.code, -32602);
+        assert!(store.is_empty().unwrap());
+
+        let cases: Vec<(&str, Value, bool)> = vec![
+            (
+                "shell_startup_toggle",
+                json!({ "entry_name": "SecurityHealth", "enable": false }),
+                true,
+            ),
+            ("shell_startup_delete", json!({ "entry_name": "CustomUpdater" }), true),
+            (
+                "shell_uninstall_run",
+                json!({ "display_name": "Git for Windows", "quiet": true }),
+                false,
+            ),
+            (
+                "shell_shellex_toggle",
+                json!({ "clsid": "{23170F69-40C1-278A-1000-000100020000}", "enable": false }),
+                true,
+            ),
+            (
+                "shell_menu_toggle",
+                json!({ "menu_key": "VSCode", "enable": false }),
+                true,
+            ),
+            (
+                "shell_menu_new_toggle",
+                json!({ "extension": ".txt", "enable": false }),
+                true,
+            ),
+            (
+                "shell_filetypes_edit",
+                json!({ "extension": ".rs", "description": "Rust File" }),
+                true,
+            ),
+            (
+                "shell_openwith_toggle",
+                json!({ "application_name": "notepad.exe", "enable": false }),
+                true,
+            ),
+            (
+                "shell_com_clean_orphan",
+                json!({ "dll_path": r"C:\Missing\orphan_com.dll" }),
+                false,
+            ),
+            (
+                "shell_url_proto_toggle",
+                json!({ "protocol_name": "customproto", "enable": false }),
+                true,
+            ),
+            (
+                "shell_appcompat_set",
+                json!({ "exe_path": r"C:\Tools\legacy_app.exe", "layers": "WIN8RTM", "scope": "HKCU" }),
+                true,
+            ),
+            (
+                "shell_env_vars_set",
+                json!({ "scope": "User", "name": "RUSTUP_HOME", "value": r"C:\rustup" }),
+                true,
+            ),
+            ("shell_desktop_icons_restore", json!({ "profile": "Workstation" }), true),
+            ("shell_privacy_audit_clean", json!({ "categories": ["RunMRU"] }), false),
+        ];
+        assert_eq!(cases.len(), 14);
+
+        for (action_id, mut args, expect_restorable) in cases {
+            args["confirm_destructive"] = json!(true);
+            args["dry_run"] = json!(false);
+            let res = reg.dispatch(action_id, &args).unwrap();
+            assert_eq!(res["status"], json!("ok"), "action {action_id} failed");
+            assert_eq!(res["rollback_snapshot"]["action"], json!(action_id));
+            assert_eq!(res["rollback_snapshot"]["restorable"], json!(expect_restorable));
+        }
+        assert_eq!(store.len().unwrap(), 14);
     }
 }

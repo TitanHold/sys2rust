@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
+publish = false
 description = "Policy-gated MCP JSON-RPC 2.0 (2024-11-05) stdio server for all 48 sys2rust tools and mutating actions"
 
 [[bin]]
@@ -25,4 +26,5 @@ anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tracing.workspace = true

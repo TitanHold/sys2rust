@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError};
+use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError, RollbackSnapshot, RollbackStore};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, TableData, TableError, TableProvider, TableQuery, TableSchema, apply_query,
 };
@@ -28,18 +28,48 @@ pub fn all_proc_providers(backend: Arc<dyn ProcBackend>) -> Vec<Arc<dyn TablePro
 }
 
 pub fn all_proc_actions(backend: Arc<dyn ProcBackend>) -> Vec<Arc<dyn ActionCommand>> {
+    all_proc_actions_with_rollback(backend, Arc::new(RollbackStore::in_memory()))
+}
+
+pub fn all_proc_actions_with_rollback(
+    backend: Arc<dyn ProcBackend>,
+    rollback_store: Arc<RollbackStore>,
+) -> Vec<Arc<dyn ActionCommand>> {
     vec![
         Arc::new(ProcTerminateAction {
             backend: Arc::clone(&backend),
+            rollback_store: Arc::clone(&rollback_store),
         }),
         Arc::new(ProcThreadControlAction {
             backend: Arc::clone(&backend),
+            rollback_store: Arc::clone(&rollback_store),
         }),
         Arc::new(ProcCloseHandleAction {
             backend: Arc::clone(&backend),
+            rollback_store: Arc::clone(&rollback_store),
         }),
-        Arc::new(ProcDebugAttachAction { backend }),
+        Arc::new(ProcDebugAttachAction {
+            backend,
+            rollback_store,
+        }),
     ]
+}
+
+fn validate_mutating_target_pid(pid: u32) -> Result<(), McpToolError> {
+    if pid == 0 || pid == 4 || pid == std::process::id() {
+        return Err(McpToolError::InvalidParams(format!(
+            "refusing mutating process operation against protected or self PID {pid}"
+        )));
+    }
+    Ok(())
+}
+
+fn finalize_rollback_snapshot(
+    store: &RollbackStore,
+    snapshot: RollbackSnapshot,
+    dry_run: bool,
+) -> Result<RollbackSnapshot, McpToolError> {
+    if dry_run { Ok(snapshot) } else { store.record(snapshot) }
 }
 
 fn hex_u64(v: u64) -> CellValue {
@@ -818,6 +848,7 @@ impl TableProvider for ProcEtwLifeProvider {
 
 pub struct ProcTerminateAction {
     backend: Arc<dyn ProcBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 impl ActionCommand for ProcTerminateAction {
     fn command_id(&self) -> &'static str {
@@ -846,14 +877,49 @@ impl ActionCommand for ProcTerminateAction {
             .and_then(Value::as_u64)
             .and_then(|v| u32::try_from(v).ok())
             .ok_or_else(|| McpToolError::InvalidParams("missing valid integer 'pid'".to_string()))?;
+        validate_mutating_target_pid(pid)?;
         let exit_code = args.get("exit_code").and_then(Value::as_u64).unwrap_or(1) as u32;
+
+        let proc_info = self
+            .backend
+            .list_processes()
+            .ok()
+            .and_then(|list| list.into_iter().find(|p| p.pid == pid));
+        let before_state = match &proc_info {
+            Some(p) => json!({
+                "found": true,
+                "pid": p.pid,
+                "parent_pid": p.parent_pid,
+                "process_name": p.process_name,
+                "image_path": p.image_path,
+                "command_line": p.command_line,
+                "user": p.user,
+            }),
+            None => json!({ "found": false, "pid": pid }),
+        };
+        let hint = match &proc_info {
+            Some(p) if !p.image_path.is_empty() => format!(
+                "Process termination is irreversible; relaunch '{}' manually if needed",
+                p.image_path
+            ),
+            _ => format!("Process termination for PID {pid} is irreversible"),
+        };
+        let snapshot = RollbackSnapshot::non_restorable(self.command_id(), format!("pid:{pid}"), before_state, hint);
+
         let msg = self.backend.terminate_process(pid, exit_code, dry_run)?;
-        Ok(json!({ "status": "ok", "dry_run": dry_run, "message": msg }))
+        let snapshot = finalize_rollback_snapshot(&self.rollback_store, snapshot, dry_run)?;
+        Ok(json!({
+            "status": "ok",
+            "dry_run": dry_run,
+            "message": msg,
+            "rollback_snapshot": snapshot,
+        }))
     }
 }
 
 pub struct ProcThreadControlAction {
     backend: Arc<dyn ProcBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 impl ActionCommand for ProcThreadControlAction {
     fn command_id(&self) -> &'static str {
@@ -891,13 +957,46 @@ impl ActionCommand for ProcThreadControlAction {
             "resume" => false,
             other => return Err(McpToolError::InvalidParams(format!("unknown action '{other}'"))),
         };
+
+        let thread_info = self
+            .backend
+            .list_threads(None)
+            .ok()
+            .and_then(|list| list.into_iter().find(|t| t.tid == tid));
+        let before_state = match &thread_info {
+            Some(t) => json!({
+                "found": true,
+                "tid": t.tid,
+                "pid": t.pid,
+                "process_name": t.process_name,
+                "suspended": t.suspended,
+                "state": t.state,
+            }),
+            None => json!({ "found": false, "tid": tid }),
+        };
+        let inverse_action = if suspend { "resume" } else { "suspend" };
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            format!("tid:{tid}"),
+            before_state,
+            format!("Call proc_thread_control(tid={tid}, action='{inverse_action}') to revert"),
+            true,
+        );
+
         let msg = self.backend.control_thread(tid, suspend, dry_run)?;
-        Ok(json!({ "status": "ok", "dry_run": dry_run, "message": msg }))
+        let snapshot = finalize_rollback_snapshot(&self.rollback_store, snapshot, dry_run)?;
+        Ok(json!({
+            "status": "ok",
+            "dry_run": dry_run,
+            "message": msg,
+            "rollback_snapshot": snapshot,
+        }))
     }
 }
 
 pub struct ProcCloseHandleAction {
     backend: Arc<dyn ProcBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 impl ActionCommand for ProcCloseHandleAction {
     fn command_id(&self) -> &'static str {
@@ -926,17 +1025,49 @@ impl ActionCommand for ProcCloseHandleAction {
             .and_then(Value::as_u64)
             .and_then(|v| u32::try_from(v).ok())
             .ok_or_else(|| McpToolError::InvalidParams("missing valid integer 'pid'".to_string()))?;
+        validate_mutating_target_pid(pid)?;
         let handle = args
             .get("handle")
             .and_then(Value::as_u64)
             .ok_or_else(|| McpToolError::InvalidParams("missing valid integer 'handle'".to_string()))?;
+
+        let handle_info = self
+            .backend
+            .list_handles(Some(pid))
+            .ok()
+            .and_then(|list| list.into_iter().find(|h| h.pid == pid && h.handle_value == handle));
+        let before_state = match &handle_info {
+            Some(h) => json!({
+                "found": true,
+                "pid": h.pid,
+                "handle_value": h.handle_value,
+                "object_type": h.object_type,
+                "object_name": h.object_name,
+                "access_mask": h.access_mask,
+            }),
+            None => json!({ "found": false, "pid": pid, "handle_value": handle }),
+        };
+        let snapshot = RollbackSnapshot::non_restorable(
+            self.command_id(),
+            format!("pid:{pid}:handle:{handle:#x}"),
+            before_state,
+            "Closing a remote kernel handle is irreversible; target process must reopen the resource",
+        );
+
         let msg = self.backend.close_remote_handle(pid, handle, dry_run)?;
-        Ok(json!({ "status": "ok", "dry_run": dry_run, "message": msg }))
+        let snapshot = finalize_rollback_snapshot(&self.rollback_store, snapshot, dry_run)?;
+        Ok(json!({
+            "status": "ok",
+            "dry_run": dry_run,
+            "message": msg,
+            "rollback_snapshot": snapshot,
+        }))
     }
 }
 
 pub struct ProcDebugAttachAction {
     backend: Arc<dyn ProcBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 impl ActionCommand for ProcDebugAttachAction {
     fn command_id(&self) -> &'static str {
@@ -965,9 +1096,40 @@ impl ActionCommand for ProcDebugAttachAction {
             .and_then(Value::as_u64)
             .and_then(|v| u32::try_from(v).ok())
             .ok_or_else(|| McpToolError::InvalidParams("missing valid integer 'pid'".to_string()))?;
+        validate_mutating_target_pid(pid)?;
         let timeout_ms = args.get("timeout_ms").and_then(Value::as_u64).unwrap_or(200);
+
+        let proc_info = self
+            .backend
+            .list_processes()
+            .ok()
+            .and_then(|list| list.into_iter().find(|p| p.pid == pid));
+        let before_state = match &proc_info {
+            Some(p) => json!({
+                "found": true,
+                "pid": p.pid,
+                "process_name": p.process_name,
+                "image_path": p.image_path,
+                "timeout_ms": timeout_ms,
+            }),
+            None => json!({ "found": false, "pid": pid, "timeout_ms": timeout_ms }),
+        };
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            format!("pid:{pid}"),
+            before_state,
+            "Debugger probe automatically detaches via DebugActiveProcessStop with DebugSetProcessKillOnExit(false)",
+            true,
+        );
+
         let evs = self.backend.attach_debugger_probe(pid, timeout_ms, dry_run)?;
-        Ok(json!({ "status": "ok", "dry_run": dry_run, "events": evs }))
+        let snapshot = finalize_rollback_snapshot(&self.rollback_store, snapshot, dry_run)?;
+        Ok(json!({
+            "status": "ok",
+            "dry_run": dry_run,
+            "events": evs,
+            "rollback_snapshot": snapshot,
+        }))
     }
 }
 
@@ -1089,6 +1251,84 @@ mod tests {
             )
             .unwrap();
         assert_eq!(ok["status"], json!("ok"));
+        assert_eq!(ok["rollback_snapshot"]["action"], json!("proc_terminate"));
+        assert_eq!(ok["rollback_snapshot"]["restorable"], json!(false));
         assert_eq!(backend.list_processes().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn proc_actions_refuse_protected_and_self_pids_and_record_rollback_snapshots() {
+        let backend: Arc<dyn ProcBackend> = Arc::new(MockProcBackend::new());
+        let store = Arc::new(RollbackStore::in_memory());
+        let mut reg = McpServerRegistry::new(PolicyMode::AllowMutating);
+        for a in all_proc_actions_with_rollback(Arc::clone(&backend), Arc::clone(&store)) {
+            reg.register_action(a);
+        }
+
+        for protected_pid in [0u32, 4, std::process::id()] {
+            let err_term = reg
+                .dispatch(
+                    "proc_terminate",
+                    &json!({ "pid": protected_pid, "confirm_destructive": true, "dry_run": false }),
+                )
+                .unwrap_err();
+            assert_eq!(
+                err_term.code, -32602,
+                "expected InvalidParams for terminate PID {protected_pid}"
+            );
+
+            let err_close = reg
+                .dispatch(
+                    "proc_close_handle",
+                    &json!({ "pid": protected_pid, "handle": 0x10, "confirm_destructive": true, "dry_run": false }),
+                )
+                .unwrap_err();
+            assert_eq!(
+                err_close.code, -32602,
+                "expected InvalidParams for close_handle PID {protected_pid}"
+            );
+        }
+        assert!(store.is_empty().unwrap());
+
+        // Dry run returns rollback_snapshot preview without mutating or recording to store
+        let dry_thread = reg
+            .dispatch(
+                "proc_thread_control",
+                &json!({ "tid": 4208, "action": "suspend", "confirm_destructive": true, "dry_run": true }),
+            )
+            .unwrap();
+        assert_eq!(dry_thread["rollback_snapshot"]["restorable"], json!(true));
+        assert!(store.is_empty().unwrap());
+
+        // Live apply across thread control, debug attach, close handle, and terminate records 4 snapshots
+        let r1 = reg
+            .dispatch(
+                "proc_thread_control",
+                &json!({ "tid": 4208, "action": "suspend", "confirm_destructive": true, "dry_run": false }),
+            )
+            .unwrap();
+        assert_eq!(r1["rollback_snapshot"]["restorable"], json!(true));
+        let r2 = reg
+            .dispatch(
+                "proc_debug_attach",
+                &json!({ "pid": 4200, "confirm_destructive": true, "dry_run": false }),
+            )
+            .unwrap();
+        assert_eq!(r2["rollback_snapshot"]["restorable"], json!(true));
+        let r3 = reg
+            .dispatch(
+                "proc_close_handle",
+                &json!({ "pid": 4200, "handle": 0x1A4, "confirm_destructive": true, "dry_run": false }),
+            )
+            .unwrap();
+        assert_eq!(r3["rollback_snapshot"]["restorable"], json!(false));
+        let r4 = reg
+            .dispatch(
+                "proc_terminate",
+                &json!({ "pid": 4200, "confirm_destructive": true, "dry_run": false }),
+            )
+            .unwrap();
+        assert_eq!(r4["rollback_snapshot"]["before_state"]["found"], json!(true));
+        assert_eq!(store.len().unwrap(), 4);
     }
 }

@@ -16,6 +16,9 @@ struct Args {
     /// Enable mutating ActionCommands (still requires confirm_destructive=true)
     #[arg(long)]
     allow_mutating: bool,
+    /// Allow dry_run=true previews of mutating actions while blocking live mutations (overrides --allow-mutating)
+    #[arg(long)]
+    dry_run_only: bool,
     /// Use offline synthetic backends
     #[arg(long)]
     offline: Option<PathBuf>,
@@ -27,15 +30,11 @@ struct Args {
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     init_logging(args.verbose);
+    let policy = PolicyMode::from_flags(args.allow_mutating, args.dry_run_only);
     let cfg = Sys2RustConfig {
-        allow_mutating: args.allow_mutating,
+        allow_mutating: policy.allows_live_mutation(),
         offline_fixture_dir: args.offline,
         ..Sys2RustConfig::default()
-    };
-    let policy = if args.allow_mutating {
-        PolicyMode::AllowMutating
-    } else {
-        PolicyMode::ReadOnlyOnly
     };
     if args.tools {
         println!("{}", print_tools_manifest_json(policy, &cfg)?);

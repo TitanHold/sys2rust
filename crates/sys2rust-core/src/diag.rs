@@ -24,6 +24,7 @@ pub struct AvailabilityReport {
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub fn check_elevation() -> ElevationStatus {
+    use crate::AlignedBuf;
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Security::{
         GetTokenInformation, LUID_AND_ATTRIBUTES, LookupPrivilegeNameW, SE_PRIVILEGE_ENABLED, TOKEN_ELEVATION,
@@ -62,41 +63,48 @@ pub fn check_elevation() -> ElevationStatus {
 
         let mut priv_len = 0u32;
         let _ = GetTokenInformation(token, TokenPrivileges, None, 0, &mut priv_len);
-        if priv_len > 0 {
-            let mut buf = vec![0u8; priv_len as usize];
+        if priv_len as usize >= std::mem::size_of::<TOKEN_PRIVILEGES>() {
+            let mut buf = AlignedBuf::zeroed(priv_len as usize);
+            let mut returned_len = 0u32;
             if GetTokenInformation(
                 token,
                 TokenPrivileges,
                 Some(buf.as_mut_ptr().cast()),
                 priv_len,
-                &mut priv_len,
+                &mut returned_len,
             )
             .is_ok()
             {
-                let tp = &*(buf.as_ptr().cast::<TOKEN_PRIVILEGES>());
-                let count = tp.PrivilegeCount as usize;
-                let base_ptr = tp.Privileges.as_ptr();
-                let slice: &[LUID_AND_ATTRIBUTES] = std::slice::from_raw_parts(base_ptr, count);
-                for entry in slice {
-                    let mut name_buf = [0u16; 128];
-                    let mut name_len = name_buf.len() as u32;
-                    let name = if LookupPrivilegeNameW(
-                        None,
-                        &entry.Luid,
-                        Some(windows::core::PWSTR(name_buf.as_mut_ptr())),
-                        &mut name_len,
-                    )
-                    .is_ok()
-                    {
-                        String::from_utf16_lossy(&name_buf[..name_len as usize])
-                    } else {
-                        format!("LUID({}:{})", entry.Luid.HighPart, entry.Luid.LowPart)
-                    };
-                    status.privileges.push(PrivilegeInfo {
-                        name,
-                        enabled: (entry.Attributes & SE_PRIVILEGE_ENABLED)
-                            != windows::Win32::Security::TOKEN_PRIVILEGES_ATTRIBUTES(0),
-                    });
+                let valid_len = (returned_len as usize).min(buf.byte_len());
+                if let Some(tp) = buf.as_ref_with_len::<TOKEN_PRIVILEGES>(valid_len) {
+                    let count = tp.PrivilegeCount as usize;
+                    let priv_off = std::mem::offset_of!(TOKEN_PRIVILEGES, Privileges);
+                    let max_entries = valid_len.saturating_sub(priv_off) / std::mem::size_of::<LUID_AND_ATTRIBUTES>();
+                    let slice = buf
+                        .as_slice_at_with_len::<LUID_AND_ATTRIBUTES>(priv_off, count.min(max_entries), valid_len)
+                        .unwrap_or(&[]);
+                    for entry in slice {
+                        let mut name_buf = [0u16; 128];
+                        let mut name_len = name_buf.len() as u32;
+                        let name = if LookupPrivilegeNameW(
+                            None,
+                            &entry.Luid,
+                            Some(windows::core::PWSTR(name_buf.as_mut_ptr())),
+                            &mut name_len,
+                        )
+                        .is_ok()
+                        {
+                            let bounded = (name_len as usize).min(name_buf.len());
+                            String::from_utf16_lossy(&name_buf[..bounded])
+                        } else {
+                            format!("LUID({}:{})", entry.Luid.HighPart, entry.Luid.LowPart)
+                        };
+                        status.privileges.push(PrivilegeInfo {
+                            name,
+                            enabled: (entry.Attributes & SE_PRIVILEGE_ENABLED)
+                                != windows::Win32::Security::TOKEN_PRIVILEGES_ATTRIBUTES(0),
+                        });
+                    }
                 }
             }
         }
@@ -119,7 +127,7 @@ pub fn check_elevation() -> ElevationStatus {
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub fn enable_se_debug_privilege() -> bool {
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, GetLastError, HANDLE, LUID};
     use windows::Win32::Security::{
         AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_DEBUG_NAME, SE_PRIVILEGE_ENABLED,
         TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
@@ -140,7 +148,7 @@ pub fn enable_se_debug_privilege() -> bool {
                     Attributes: SE_PRIVILEGE_ENABLED,
                 }],
             };
-            AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None).is_ok()
+            AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None).is_ok() && GetLastError() == ERROR_SUCCESS
         } else {
             false
         };

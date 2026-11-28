@@ -5,7 +5,7 @@ use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use sys2rust_core::binary::{decode_utf16le_nul, dmtf_to_datetime};
-use sys2rust_core::{Sys2RustConfig, Sys2RustError, Sys2RustResult};
+use sys2rust_core::{AlignedBuf, Sys2RustConfig, Sys2RustError, Sys2RustResult};
 use winreg::RegKey;
 use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
 
@@ -18,7 +18,7 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiGetDeviceInstanceIdW, SetupDiGetDeviceInterfaceDetailW, SetupDiGetDeviceRegistryPropertyW,
     SetupDiSetClassInstallParamsW,
 };
-use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_ITEMS, GENERIC_READ, GENERIC_WRITE, GetLastError};
+use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_ITEMS, GENERIC_READ, GetLastError};
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, MFT_CATEGORY_AUDIO_DECODER, MFT_CATEGORY_AUDIO_ENCODER, MFT_CATEGORY_VIDEO_DECODER,
     MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ALL, MFT_FRIENDLY_NAME_Attribute, MFTEnum2,
@@ -29,7 +29,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CoTaskMemFree,
-    EOLE_AUTHENTICATION_CAPABILITIES, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
+    CoUninitialize, EOLE_AUTHENTICATION_CAPABILITIES, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ole::{SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound};
@@ -103,8 +103,46 @@ fn pwstr_to_string(ptr: PWSTR) -> String {
     unsafe { ptr.to_string().unwrap_or_default() }
 }
 
-unsafe fn com_init() {
-    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+struct ComGuard {
+    should_uninit: bool,
+}
+
+impl ComGuard {
+    fn init() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        // Both S_OK and S_FALSE require a matching CoUninitialize; RPC_E_CHANGED_MODE does not.
+        Self {
+            should_uninit: hr.is_ok(),
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+struct MftActivateGuard {
+    ptr: *mut Option<IMFActivate>,
+    count: usize,
+}
+
+impl Drop for MftActivateGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                for i in 0..self.count {
+                    std::ptr::drop_in_place(self.ptr.add(i));
+                }
+                CoTaskMemFree(Some(self.ptr.cast()));
+            }
+        }
+    }
 }
 
 fn query_driver_version_info(path: &str) -> (String, String, String) {
@@ -118,7 +156,7 @@ fn query_driver_version_info(path: &str) -> (String, String, String) {
         if sz == 0 {
             return (String::new(), String::new(), String::new());
         }
-        let mut buf = vec![0u8; sz as usize];
+        let mut buf = AlignedBuf::zeroed(sz as usize);
         if GetFileVersionInfoW(PCWSTR(wide.as_ptr()), Some(0), sz, buf.as_mut_ptr().cast()).is_err() {
             return (String::new(), String::new(), String::new());
         }
@@ -134,9 +172,8 @@ fn query_driver_version_info(path: &str) -> (String, String, String) {
         )
         .as_bool()
             && trans_len >= 4
-            && !trans_ptr.is_null()
+            && let Some(pair) = buf.read_u16_from_ptr(trans_ptr, 2)
         {
-            let pair = std::slice::from_raw_parts(trans_ptr.cast::<u16>(), 2);
             (pair[0], pair[1])
         } else {
             (0x0409, 0x04B0)
@@ -147,11 +184,10 @@ fn query_driver_version_info(path: &str) -> (String, String, String) {
             let mut ptr: *mut c_void = std::ptr::null_mut();
             let mut len = 0u32;
             if VerQueryValueW(buf.as_ptr().cast(), PCWSTR(sub.as_ptr()), &mut ptr, &mut len).as_bool()
-                && !ptr.is_null()
                 && len > 0
+                && let Some(units) = buf.read_u16_from_ptr(ptr, len as usize)
             {
-                let sl = std::slice::from_raw_parts(ptr.cast::<u16>(), len as usize);
-                wchar_to_string(sl)
+                wchar_to_string(&units)
             } else {
                 String::new()
             }
@@ -208,13 +244,13 @@ fn list_drivers_via_scm(windir: &str) -> Sys2RustResult<Vec<DriverEntry>> {
             Some(&mut resume),
             None,
         );
-        let mut buf = vec![0u8; bytes_needed.max(4096) as usize];
+        let mut buf = AlignedBuf::zeroed(bytes_needed.max(4096) as usize);
         let res = EnumServicesStatusExW(
             scm,
             SC_ENUM_PROCESS_INFO,
             SERVICE_DRIVER,
             SERVICE_STATE_ALL,
-            Some(&mut buf),
+            Some(buf.as_bytes_mut()),
             &mut bytes_needed,
             &mut returned,
             Some(&mut resume),
@@ -228,7 +264,10 @@ fn list_drivers_via_scm(windir: &str) -> Sys2RustResult<Vec<DriverEntry>> {
             });
         }
 
-        let slice = std::slice::from_raw_parts(buf.as_ptr().cast::<ENUM_SERVICE_STATUS_PROCESSW>(), returned as usize);
+        let max_items = buf.byte_len() / size_of::<ENUM_SERVICE_STATUS_PROCESSW>();
+        let slice = buf
+            .as_slice::<ENUM_SERVICE_STATUS_PROCESSW>((returned as usize).min(max_items))
+            .unwrap_or(&[]);
         let mut out = Vec::with_capacity(slice.len());
         let mut seen_names = BTreeSet::new();
 
@@ -239,17 +278,18 @@ fn list_drivers_via_scm(windir: &str) -> Sys2RustResult<Vec<DriverEntry>> {
             if let Ok(hs) = OpenServiceW(scm, PCWSTR(svc_w.as_ptr()), SERVICE_QUERY_CONFIG) {
                 let mut needed = 0u32;
                 let _ = QueryServiceConfigW(hs, None, 0, &mut needed);
-                if needed > 0 {
-                    let mut cbuf = vec![0u8; needed as usize];
+                if needed as usize >= size_of::<QUERY_SERVICE_CONFIGW>() {
+                    let mut cbuf = AlignedBuf::zeroed(needed as usize);
+                    let mut out_needed = 0u32;
                     if QueryServiceConfigW(
                         hs,
                         Some(cbuf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>()),
                         needed,
-                        &mut needed,
+                        &mut out_needed,
                     )
                     .is_ok()
+                        && let Some(qc) = cbuf.as_ref::<QUERY_SERVICE_CONFIGW>()
                     {
-                        let qc = &*(cbuf.as_ptr().cast::<QUERY_SERVICE_CONFIGW>());
                         raw_bin = pwstr_to_string(qc.lpBinaryPathName);
                     }
                 }
@@ -368,13 +408,13 @@ impl HwBackend for LiveHwBackend {
                 Some(&mut resume),
                 None,
             );
-            let mut buf = vec![0u8; bytes_needed.max(4096) as usize];
+            let mut buf = AlignedBuf::zeroed(bytes_needed.max(4096) as usize);
             let res = EnumServicesStatusExW(
                 scm,
                 SC_ENUM_PROCESS_INFO,
                 SERVICE_WIN32,
                 SERVICE_STATE_ALL,
-                Some(&mut buf),
+                Some(buf.as_bytes_mut()),
                 &mut bytes_needed,
                 &mut returned,
                 Some(&mut resume),
@@ -388,8 +428,10 @@ impl HwBackend for LiveHwBackend {
                 });
             }
 
-            let slice =
-                std::slice::from_raw_parts(buf.as_ptr().cast::<ENUM_SERVICE_STATUS_PROCESSW>(), returned as usize);
+            let max_items = buf.byte_len() / size_of::<ENUM_SERVICE_STATUS_PROCESSW>();
+            let slice = buf
+                .as_slice::<ENUM_SERVICE_STATUS_PROCESSW>((returned as usize).min(max_items))
+                .unwrap_or(&[]);
             let mut out = Vec::with_capacity(slice.len());
 
             for item in slice {
@@ -414,17 +456,18 @@ impl HwBackend for LiveHwBackend {
                 if let Ok(hs) = OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_QUERY_CONFIG) {
                     let mut needed = 0u32;
                     let _ = QueryServiceConfigW(hs, None, 0, &mut needed);
-                    if needed > 0 {
-                        let mut cbuf = vec![0u8; needed as usize];
+                    if needed as usize >= size_of::<QUERY_SERVICE_CONFIGW>() {
+                        let mut cbuf = AlignedBuf::zeroed(needed as usize);
+                        let mut out_needed = 0u32;
                         if QueryServiceConfigW(
                             hs,
                             Some(cbuf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>()),
                             needed,
-                            &mut needed,
+                            &mut out_needed,
                         )
                         .is_ok()
+                            && let Some(qc) = cbuf.as_ref::<QUERY_SERVICE_CONFIGW>()
                         {
-                            let qc = &*(cbuf.as_ptr().cast::<QUERY_SERVICE_CONFIGW>());
                             startup_type = match qc.dwStartType.0 {
                                 0 => "Boot",
                                 1 => "System",
@@ -609,52 +652,56 @@ impl HwBackend for LiveHwBackend {
     fn list_tasks(&self) -> Sys2RustResult<Vec<TaskEntry>> {
         // Primary: Task Scheduler COM (ITaskService)
         let mut out = Vec::new();
-        unsafe {
-            com_init();
-            if let Ok(service) = CoCreateInstance::<_, ITaskService>(&TaskScheduler, None, CLSCTX_ALL)
-                && service
-                    .Connect(
-                        &VARIANT::default(),
-                        &VARIANT::default(),
-                        &VARIANT::default(),
-                        &VARIANT::default(),
-                    )
-                    .is_ok()
-                && let Ok(root) = service.GetFolder(&BSTR::from(r"\"))
-            {
-                fn walk_folder(folder: &ITaskFolder, path: &str, out: &mut Vec<TaskEntry>) {
-                    unsafe {
-                        if let Ok(tasks) = folder.GetTasks(1)
-                            && let Ok(count) = tasks.Count()
-                        {
-                            for i in 1..=count.min(256) {
-                                if let Ok(task) = tasks.get_Item(&VARIANT::from(i)) {
-                                    let name = task.Name().map(|b| b.to_string()).unwrap_or_default();
-                                    let enabled = task.Enabled().map(|b| b.as_bool()).unwrap_or(false);
-                                    let xml_str = task.Xml().map(|b| b.to_string()).unwrap_or_default();
-                                    if let Ok(mut parsed) = parse_task_scheduler_xml(path, &name, xml_str.as_bytes()) {
-                                        parsed.enabled = enabled;
-                                        parsed.last_result = task.LastTaskResult().unwrap_or(0) as u32;
-                                        out.push(parsed);
+        {
+            let _com = ComGuard::init();
+            unsafe {
+                if let Ok(service) = CoCreateInstance::<_, ITaskService>(&TaskScheduler, None, CLSCTX_ALL)
+                    && service
+                        .Connect(
+                            &VARIANT::default(),
+                            &VARIANT::default(),
+                            &VARIANT::default(),
+                            &VARIANT::default(),
+                        )
+                        .is_ok()
+                    && let Ok(root) = service.GetFolder(&BSTR::from(r"\"))
+                {
+                    fn walk_folder(folder: &ITaskFolder, path: &str, out: &mut Vec<TaskEntry>) {
+                        unsafe {
+                            if let Ok(tasks) = folder.GetTasks(1)
+                                && let Ok(count) = tasks.Count()
+                            {
+                                for i in 1..=count.min(256) {
+                                    if let Ok(task) = tasks.get_Item(&VARIANT::from(i)) {
+                                        let name = task.Name().map(|b| b.to_string()).unwrap_or_default();
+                                        let enabled = task.Enabled().map(|b| b.as_bool()).unwrap_or(false);
+                                        let xml_str = task.Xml().map(|b| b.to_string()).unwrap_or_default();
+                                        if let Ok(mut parsed) =
+                                            parse_task_scheduler_xml(path, &name, xml_str.as_bytes())
+                                        {
+                                            parsed.enabled = enabled;
+                                            parsed.last_result = task.LastTaskResult().unwrap_or(0) as u32;
+                                            out.push(parsed);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Ok(subfolders) = folder.GetFolders(0)
+                                && let Ok(fcount) = subfolders.Count()
+                            {
+                                for i in 1..=fcount.min(64) {
+                                    if let Ok(sub) = subfolders.get_Item(&VARIANT::from(i)) {
+                                        let sub_path = sub.Path().map(|b| b.to_string()).unwrap_or_default();
+                                        walk_folder(&sub, &sub_path, out);
                                     }
                                 }
                             }
                         }
-                        if let Ok(subfolders) = folder.GetFolders(0)
-                            && let Ok(fcount) = subfolders.Count()
-                        {
-                            for i in 1..=fcount.min(64) {
-                                if let Ok(sub) = subfolders.get_Item(&VARIANT::from(i)) {
-                                    let sub_path = sub.Path().map(|b| b.to_string()).unwrap_or_default();
-                                    walk_folder(&sub, &sub_path, out);
-                                }
-                            }
-                        }
                     }
-                }
-                walk_folder(&root, r"\", &mut out);
-                if !out.is_empty() {
-                    return Ok(out);
+                    walk_folder(&root, r"\", &mut out);
+                    if !out.is_empty() {
+                        return Ok(out);
+                    }
                 }
             }
         }
@@ -685,8 +732,8 @@ impl HwBackend for LiveHwBackend {
         };
         let query = if wql.is_empty() { &self.cfg.wmi_query } else { wql };
 
+        let _com = ComGuard::init();
         unsafe {
-            com_init();
             let locator: IWbemLocator =
                 CoCreateInstance(&WbemLocator, None, CLSCTX_ALL).map_err(|e| Sys2RustError::SourceUnavailable {
                     source_name: "WbemLocator",
@@ -806,7 +853,8 @@ impl HwBackend for LiveHwBackend {
                 }
                 let mut id_buf = vec![0u8; needed as usize];
                 let got = EnumSystemFirmwareTables(prov, Some(&mut id_buf));
-                for &chunk in id_buf[..got as usize].as_chunks::<4>().0 {
+                let got_len = (got as usize).min(id_buf.len());
+                for &chunk in id_buf[..got_len].as_chunks::<4>().0 {
                     let tid = u32::from_le_bytes(chunk);
                     let t_sz = GetSystemFirmwareTable(prov, tid, None);
                     if t_sz == 0 || t_sz > 16 * 1024 * 1024 {
@@ -814,7 +862,7 @@ impl HwBackend for LiveHwBackend {
                     }
                     let mut raw = vec![0u8; t_sz as usize];
                     let actual = GetSystemFirmwareTable(prov, tid, Some(&mut raw));
-                    raw.truncate(actual as usize);
+                    raw.truncate((actual as usize).min(raw.len()));
                     if sig_str == "RSMB" {
                         if let Ok(entry) = parse_smbios_raw_data(&raw) {
                             out.push(entry);
@@ -859,19 +907,26 @@ impl HwBackend for LiveHwBackend {
 
                 let mut req_size = 0u32;
                 let _ = SetupDiGetDeviceInterfaceDetailW(hdev, &if_data, None, 0, Some(&mut req_size), None);
-                if req_size < 8 {
+                if (req_size as usize) < size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() {
                     continue;
                 }
-                let mut detail_buf = vec![0u8; req_size as usize];
-                let detail = &mut *(detail_buf.as_mut_ptr().cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>());
-                detail.cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
-                if SetupDiGetDeviceInterfaceDetailW(hdev, &if_data, Some(detail), req_size, None, None).is_err() {
-                    continue;
+                let mut detail_buf = AlignedBuf::zeroed(req_size as usize);
+                {
+                    let Some(detail) = detail_buf.as_mut::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() else {
+                        continue;
+                    };
+                    detail.cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+                    if SetupDiGetDeviceInterfaceDetailW(hdev, &if_data, Some(detail), req_size, None, None).is_err() {
+                        continue;
+                    }
                 }
-                let dev_path_ptr = detail.DevicePath.as_ptr();
+                let dev_path_off = std::mem::offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
+                let Some(dev_path_w) = detail_buf.read_utf16_nul(dev_path_off) else {
+                    continue;
+                };
                 let Ok(h_bat) = CreateFileW(
-                    PCWSTR(dev_path_ptr),
-                    GENERIC_READ.0 | GENERIC_WRITE.0,
+                    PCWSTR(dev_path_w.as_ptr()),
+                    GENERIC_READ.0,
                     FILE_SHARE_READ | FILE_SHARE_WRITE,
                     None,
                     OPEN_EXISTING,
@@ -974,45 +1029,50 @@ impl HwBackend for LiveHwBackend {
     fn list_codecs(&self) -> Sys2RustResult<Vec<CodecEntry>> {
         let mut out = Vec::new();
         // 1. Media Foundation Transforms via MFTEnum2
-        unsafe {
-            com_init();
-            for (label, cat) in [
-                ("MFT Video Decoder", MFT_CATEGORY_VIDEO_DECODER),
-                ("MFT Video Encoder", MFT_CATEGORY_VIDEO_ENCODER),
-                ("MFT Audio Decoder", MFT_CATEGORY_AUDIO_DECODER),
-                ("MFT Audio Encoder", MFT_CATEGORY_AUDIO_ENCODER),
-            ] {
-                let mut pp_act: *mut Option<IMFActivate> = std::ptr::null_mut();
-                let mut count = 0u32;
-                if MFTEnum2(cat, MFT_ENUM_FLAG_ALL, None, None, None, &mut pp_act, &mut count).is_ok()
-                    && !pp_act.is_null()
-                {
-                    let acts = std::slice::from_raw_parts(pp_act, count as usize);
-                    for act in acts.iter().flatten() {
-                        let mut name_ptr = PWSTR::null();
-                        let mut len = 0u32;
-                        let name = if act
-                            .GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut name_ptr, &mut len)
-                            .is_ok()
-                        {
-                            let s = pwstr_to_string(name_ptr);
-                            CoTaskMemFree(Some(name_ptr.0.cast()));
-                            s
-                        } else {
-                            "Unnamed MFT".to_string()
+        {
+            let _com = ComGuard::init();
+            unsafe {
+                for (label, cat) in [
+                    ("MFT Video Decoder", MFT_CATEGORY_VIDEO_DECODER),
+                    ("MFT Video Encoder", MFT_CATEGORY_VIDEO_ENCODER),
+                    ("MFT Audio Decoder", MFT_CATEGORY_AUDIO_DECODER),
+                    ("MFT Audio Encoder", MFT_CATEGORY_AUDIO_ENCODER),
+                ] {
+                    let mut pp_act: *mut Option<IMFActivate> = std::ptr::null_mut();
+                    let mut count = 0u32;
+                    if MFTEnum2(cat, MFT_ENUM_FLAG_ALL, None, None, None, &mut pp_act, &mut count).is_ok()
+                        && !pp_act.is_null()
+                    {
+                        let act_guard = MftActivateGuard {
+                            ptr: pp_act,
+                            count: count as usize,
                         };
-                        out.push(CodecEntry {
-                            codec_name: name,
-                            codec_type: label.to_string(),
-                            clsid: String::new(),
-                            filename: String::new(),
-                            merit: 0,
-                            disabled: false,
-                            version: String::new(),
-                            company: String::new(),
-                        });
+                        let acts = std::slice::from_raw_parts(act_guard.ptr, act_guard.count);
+                        for act in acts.iter().flatten() {
+                            let mut name_ptr = PWSTR::null();
+                            let mut len = 0u32;
+                            let name = if act
+                                .GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut name_ptr, &mut len)
+                                .is_ok()
+                            {
+                                let s = pwstr_to_string(name_ptr);
+                                CoTaskMemFree(Some(name_ptr.0.cast()));
+                                s
+                            } else {
+                                "Unnamed MFT".to_string()
+                            };
+                            out.push(CodecEntry {
+                                codec_name: name,
+                                codec_type: label.to_string(),
+                                clsid: String::new(),
+                                filename: String::new(),
+                                merit: 0,
+                                disabled: false,
+                                version: String::new(),
+                                company: String::new(),
+                            });
+                        }
                     }
-                    CoTaskMemFree(Some(pp_act.cast()));
                 }
             }
         }
@@ -1416,8 +1476,8 @@ impl HwBackend for LiveHwBackend {
         if dry_run {
             return Ok(format!("[dry-run] would {action} scheduled task '{task_path}'"));
         }
+        let _com = ComGuard::init();
         unsafe {
-            com_init();
             let service: ITaskService =
                 CoCreateInstance(&TaskScheduler, None, CLSCTX_ALL).map_err(|e| Sys2RustError::SourceUnavailable {
                     source_name: "TaskScheduler",

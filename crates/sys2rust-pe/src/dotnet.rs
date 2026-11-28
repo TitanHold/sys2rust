@@ -89,7 +89,9 @@ pub fn parse_dotnet_metadata(pe: &PeFile<'_>) -> Sys2RustResult<Option<DotNetAss
     let stream_count = usize::from(read_u16_le(meta_bytes, pos + 2).unwrap_or(0));
     pos += 4;
 
-    let mut streams = Vec::with_capacity(stream_count);
+    // Each BSJB stream header consumes at least 8 bytes (u32 offset + u32 size) before breaking.
+    let max_possible_streams = meta_bytes.len().saturating_sub(pos) / 8;
+    let mut streams = Vec::with_capacity(stream_count.min(max_possible_streams));
     for _ in 0..stream_count {
         if pos + 8 > meta_bytes.len() {
             break;
@@ -393,4 +395,31 @@ pub fn extract_dotnet_resources(resources: &[DotNetResource], out_dir: &Path) ->
         written.push(path);
     }
     Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_inflated_bsjb_stream_count_without_overallocating() {
+        let mut pe_bytes = crate::fixture::build_synthetic_pe64_dotnet();
+        // Locate BSJB magic in the synthetic PE fixture and inflate the stream_count field to u16::MAX.
+        let bsjb_pos = pe_bytes
+            .windows(4)
+            .position(|w| w == BSJB_SIGNATURE.to_le_bytes())
+            .expect("synthetic fixture must contain BSJB metadata root");
+        let ver_len = read_u32_le(&pe_bytes, bsjb_pos + 12).unwrap_or(0) as usize;
+        let stream_hdr_off = bsjb_pos + align4(16 + ver_len);
+        // Set flags=0, stream_count=u16::MAX and truncate the stream list payload right after.
+        pe_bytes[stream_hdr_off + 2] = 0xFF;
+        pe_bytes[stream_hdr_off + 3] = 0xFF;
+        // Zero out the remaining stream headers so no valid #~ stream is found, exercising the bounded cap.
+        for b in &mut pe_bytes[stream_hdr_off + 4..] {
+            *b = 0;
+        }
+        let pe = PeFile::parse(&pe_bytes).expect("PE headers remain valid");
+        let err = parse_dotnet_metadata(&pe).expect_err("corrupted metadata must return Err cleanly");
+        assert!(err.to_string().contains("#~") || err.to_string().contains("CLR"));
+    }
 }

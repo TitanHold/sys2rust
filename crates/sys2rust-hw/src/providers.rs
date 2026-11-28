@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError};
+use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError, RollbackSnapshot, RollbackStore};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, TableData, TableError, TableProvider, TableQuery, TableSchema, apply_query,
 };
@@ -25,18 +25,39 @@ pub fn all_hw_providers(backend: Arc<dyn HwBackend>, cfg: Sys2RustConfig) -> Vec
 }
 
 pub fn all_hw_actions(backend: Arc<dyn HwBackend>) -> Vec<Arc<dyn ActionCommand>> {
+    all_hw_actions_with_rollback(backend, Arc::new(RollbackStore::in_memory()))
+}
+
+pub fn all_hw_actions_with_rollback(
+    backend: Arc<dyn HwBackend>,
+    rollback_store: Arc<RollbackStore>,
+) -> Vec<Arc<dyn ActionCommand>> {
     vec![
         Arc::new(HwServiceControlAction {
             backend: Arc::clone(&backend),
+            rollback_store: Arc::clone(&rollback_store),
         }),
         Arc::new(HwDeviceControlAction {
             backend: Arc::clone(&backend),
+            rollback_store: Arc::clone(&rollback_store),
         }),
         Arc::new(HwTaskControlAction {
             backend: Arc::clone(&backend),
+            rollback_store: Arc::clone(&rollback_store),
         }),
-        Arc::new(HwCodecControlAction { backend }),
+        Arc::new(HwCodecControlAction {
+            backend,
+            rollback_store,
+        }),
     ]
+}
+
+fn finalize_rollback_snapshot(
+    store: &RollbackStore,
+    snapshot: RollbackSnapshot,
+    dry_run: bool,
+) -> Result<RollbackSnapshot, McpToolError> {
+    if dry_run { Ok(snapshot) } else { store.record(snapshot) }
 }
 
 fn hex_u64(v: u64) -> CellValue {
@@ -659,6 +680,7 @@ impl TableProvider for HwSpecialFoldersProvider {
 
 pub struct HwServiceControlAction {
     backend: Arc<dyn HwBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 impl ActionCommand for HwServiceControlAction {
     fn command_id(&self) -> &'static str {
@@ -692,13 +714,48 @@ impl ActionCommand for HwServiceControlAction {
             .and_then(Value::as_str)
             .ok_or_else(|| McpToolError::InvalidParams("missing 'action'".to_string()))?;
         let startup = args.get("startup_type").and_then(Value::as_str);
+
+        let before = self
+            .backend
+            .list_services()
+            .ok()
+            .and_then(|list| list.into_iter().find(|s| s.service_name.eq_ignore_ascii_case(svc)));
+        let (before_state, hint) = match &before {
+            Some(s) => (
+                json!({
+                    "found": true,
+                    "service_name": s.service_name,
+                    "display_name": s.display_name,
+                    "status": s.status,
+                    "startup_type": s.startup_type,
+                    "pid": s.pid,
+                }),
+                format!(
+                    "Restore service '{}' to status={} and startup_type={} via hw_service_control",
+                    s.service_name, s.status, s.startup_type
+                ),
+            ),
+            None => (
+                json!({ "found": false, "service_name": svc }),
+                format!("Revert '{action}' on service '{svc}' via hw_service_control"),
+            ),
+        };
+        let snapshot = RollbackSnapshot::new(self.command_id(), svc, before_state, hint, true);
+
         let msg = self.backend.control_service(svc, action, startup, dry_run)?;
-        Ok(json!({ "status": "ok", "dry_run": dry_run, "message": msg }))
+        let snapshot = finalize_rollback_snapshot(&self.rollback_store, snapshot, dry_run)?;
+        Ok(json!({
+            "status": "ok",
+            "dry_run": dry_run,
+            "message": msg,
+            "rollback_snapshot": snapshot,
+        }))
     }
 }
 
 pub struct HwDeviceControlAction {
     backend: Arc<dyn HwBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 impl ActionCommand for HwDeviceControlAction {
     fn command_id(&self) -> &'static str {
@@ -730,13 +787,46 @@ impl ActionCommand for HwDeviceControlAction {
             .get("enable")
             .and_then(Value::as_bool)
             .ok_or_else(|| McpToolError::InvalidParams("missing boolean 'enable'".to_string()))?;
+
+        let before = self
+            .backend
+            .list_devices()
+            .ok()
+            .and_then(|list| list.into_iter().find(|d| d.instance_id.eq_ignore_ascii_case(id)));
+        let prev_enabled = before.as_ref().map(|d| d.connected).unwrap_or(!enable);
+        let before_state = match &before {
+            Some(d) => json!({
+                "found": true,
+                "instance_id": d.instance_id,
+                "device_name": d.device_name,
+                "status": d.status,
+                "connected": d.connected,
+                "problem_code": d.problem_code,
+            }),
+            None => json!({ "found": false, "instance_id": id }),
+        };
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            id,
+            before_state,
+            format!("Call hw_device_control(instance_id='{id}', enable={prev_enabled}) to restore"),
+            true,
+        );
+
         let msg = self.backend.control_device(id, enable, dry_run)?;
-        Ok(json!({ "status": "ok", "dry_run": dry_run, "message": msg }))
+        let snapshot = finalize_rollback_snapshot(&self.rollback_store, snapshot, dry_run)?;
+        Ok(json!({
+            "status": "ok",
+            "dry_run": dry_run,
+            "message": msg,
+            "rollback_snapshot": snapshot,
+        }))
     }
 }
 
 pub struct HwTaskControlAction {
     backend: Arc<dyn HwBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 impl ActionCommand for HwTaskControlAction {
     fn command_id(&self) -> &'static str {
@@ -768,13 +858,49 @@ impl ActionCommand for HwTaskControlAction {
             .get("action")
             .and_then(Value::as_str)
             .ok_or_else(|| McpToolError::InvalidParams("missing 'action'".to_string()))?;
+
+        let before = self.backend.list_tasks().ok().and_then(|list| {
+            list.into_iter().find(|t| {
+                let full = format!("{}\\{}", t.folder.trim_end_matches('\\'), t.task_name);
+                full.eq_ignore_ascii_case(task_path) || t.task_name.eq_ignore_ascii_case(task_path)
+            })
+        });
+        let before_state = match &before {
+            Some(t) => json!({
+                "found": true,
+                "folder": t.folder,
+                "task_name": t.task_name,
+                "enabled": t.enabled,
+                "status": t.status,
+            }),
+            None => json!({ "found": false, "task_path": task_path }),
+        };
+        let restorable = action != "run";
+        let hint = if !restorable {
+            format!("On-demand execution of scheduled task '{task_path}' cannot be undone")
+        } else {
+            let prev = before
+                .as_ref()
+                .map(|t| if t.enabled { "enable" } else { "disable" })
+                .unwrap_or(if action == "enable" { "disable" } else { "enable" });
+            format!("Call hw_task_control(task_path='{task_path}', action='{prev}') to restore")
+        };
+        let snapshot = RollbackSnapshot::new(self.command_id(), task_path, before_state, hint, restorable);
+
         let msg = self.backend.control_task(task_path, action, dry_run)?;
-        Ok(json!({ "status": "ok", "dry_run": dry_run, "message": msg }))
+        let snapshot = finalize_rollback_snapshot(&self.rollback_store, snapshot, dry_run)?;
+        Ok(json!({
+            "status": "ok",
+            "dry_run": dry_run,
+            "message": msg,
+            "rollback_snapshot": snapshot,
+        }))
     }
 }
 
 pub struct HwCodecControlAction {
     backend: Arc<dyn HwBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 impl ActionCommand for HwCodecControlAction {
     fn command_id(&self) -> &'static str {
@@ -806,8 +932,39 @@ impl ActionCommand for HwCodecControlAction {
             .get("enable")
             .and_then(Value::as_bool)
             .ok_or_else(|| McpToolError::InvalidParams("missing boolean 'enable'".to_string()))?;
+
+        let before = self.backend.list_codecs().ok().and_then(|list| {
+            list.into_iter()
+                .find(|c| c.codec_name.eq_ignore_ascii_case(cid) || c.clsid.eq_ignore_ascii_case(cid))
+        });
+        let prev_enabled = before.as_ref().map(|c| !c.disabled).unwrap_or(!enable);
+        let before_state = match &before {
+            Some(c) => json!({
+                "found": true,
+                "codec_name": c.codec_name,
+                "codec_type": c.codec_type,
+                "clsid": c.clsid,
+                "disabled": c.disabled,
+                "filename": c.filename,
+            }),
+            None => json!({ "found": false, "codec_id": cid }),
+        };
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            cid,
+            before_state,
+            format!("Call hw_codec_control(codec_id='{cid}', enable={prev_enabled}) to restore"),
+            true,
+        );
+
         let msg = self.backend.control_codec(cid, enable, dry_run)?;
-        Ok(json!({ "status": "ok", "dry_run": dry_run, "message": msg }))
+        let snapshot = finalize_rollback_snapshot(&self.rollback_store, snapshot, dry_run)?;
+        Ok(json!({
+            "status": "ok",
+            "dry_run": dry_run,
+            "message": msg,
+            "rollback_snapshot": snapshot,
+        }))
     }
 }
 
@@ -874,8 +1031,9 @@ mod tests {
         assert!(err.to_string().contains("[HARDWARE_NOT_FOUND]"));
 
         let backend: Arc<dyn HwBackend> = Arc::new(MockHwBackend::new());
+        let store = Arc::new(RollbackStore::in_memory());
         let mut reg = McpServerRegistry::new(PolicyMode::ReadOnlyOnly);
-        for a in all_hw_actions(Arc::clone(&backend)) {
+        for a in all_hw_actions_with_rollback(Arc::clone(&backend), Arc::clone(&store)) {
             reg.register_action(a);
         }
         let denied = reg
@@ -894,6 +1052,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(ok["status"], json!("ok"));
+        assert_eq!(ok["rollback_snapshot"]["action"], json!("hw_service_control"));
+        assert_eq!(ok["rollback_snapshot"]["restorable"], json!(true));
+        assert_eq!(ok["rollback_snapshot"]["before_state"]["status"], json!("Stopped"));
+        assert_eq!(store.len().unwrap(), 1);
         assert_eq!(
             backend
                 .list_services()
@@ -904,6 +1066,35 @@ mod tests {
                 .status,
             "Running"
         );
+
+        let dev = backend.list_devices().unwrap()[0].instance_id.clone();
+        let dev_res = reg
+            .dispatch(
+                "hw_device_control",
+                &json!({ "instance_id": dev, "enable": false, "confirm_destructive": true }),
+            )
+            .unwrap();
+        assert_eq!(dev_res["rollback_snapshot"]["restorable"], json!(true));
+
+        let task = backend.list_tasks().unwrap()[0].clone();
+        let task_path = format!("{}\\{}", task.folder.trim_end_matches('\\'), task.task_name);
+        let task_res = reg
+            .dispatch(
+                "hw_task_control",
+                &json!({ "task_path": task_path, "action": "disable", "confirm_destructive": true }),
+            )
+            .unwrap();
+        assert_eq!(task_res["rollback_snapshot"]["restorable"], json!(true));
+
+        let codec = backend.list_codecs().unwrap()[0].codec_name.clone();
+        let codec_res = reg
+            .dispatch(
+                "hw_codec_control",
+                &json!({ "codec_id": codec, "enable": false, "confirm_destructive": true }),
+            )
+            .unwrap();
+        assert_eq!(codec_res["rollback_snapshot"]["restorable"], json!(true));
+        assert_eq!(store.len().unwrap(), 4);
     }
 
     #[test]

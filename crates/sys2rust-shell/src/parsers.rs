@@ -280,21 +280,367 @@ pub fn validate_privacy_categories(categories: &[String]) -> Sys2RustResult<Vec<
     Ok(out)
 }
 
-/// Resolve a desktop icon profile argument either as an explicit file path or under
-/// `<config_dir>/sys2rust/desktop_profiles/<profile>.ini`.
-pub fn resolve_desktop_profile_path(profile: &str) -> PathBuf {
+/// Validate a single Windows registry key/value path segment (no separators, traversal, NUL, or control chars).
+pub fn validate_registry_segment<'a>(value: &'a str, label: &str) -> Sys2RustResult<&'a str> {
+    if value.is_empty() || value.len() > 255 || value != value.trim() {
+        return Err(Sys2RustError::InvalidArgument(format!(
+            "invalid {label}: must be 1..=255 characters without leading/trailing whitespace"
+        )));
+    }
+    if value == "."
+        || value == ".."
+        || value.contains("..")
+        || value.contains('\\')
+        || value.contains('/')
+        || value.contains('\0')
+        || value.chars().any(char::is_control)
+    {
+        return Err(Sys2RustError::InvalidArgument(format!(
+            "invalid {label} '{value}': path separators, traversal, NUL, and control characters are forbidden"
+        )));
+    }
+    Ok(value)
+}
+
+/// Validate a file extension key under `HKCR` (e.g. `.txt`, `.rs`).
+pub fn validate_file_extension(ext: &str) -> Sys2RustResult<&str> {
+    validate_registry_segment(ext, "file extension")?;
+    if !ext.starts_with('.') || ext.len() < 2 || ext.len() > 64 || ext.ends_with('.') {
+        return Err(Sys2RustError::InvalidArgument(format!(
+            "invalid file extension '{ext}': expected '.<ext>' (2..=64 chars)"
+        )));
+    }
+    if ext[1..]
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        return Err(Sys2RustError::InvalidArgument(format!(
+            "invalid file extension '{ext}': contains disallowed characters"
+        )));
+    }
+    Ok(ext)
+}
+
+/// Validate a single-segment ProgID / file-type class name read from or written under `HKCR`.
+pub fn validate_prog_id(prog_id: &str) -> Sys2RustResult<&str> {
+    validate_registry_segment(prog_id, "ProgID")?;
+    if prog_id.starts_with('.')
+        || prog_id == "*"
+        || prog_id.eq_ignore_ascii_case("CLSID")
+        || prog_id.eq_ignore_ascii_case("Applications")
+        || prog_id.eq_ignore_ascii_case("Directory")
+        || prog_id.eq_ignore_ascii_case("Folder")
+        || prog_id.eq_ignore_ascii_case("Drive")
+    {
+        return Err(Sys2RustError::InvalidArgument(format!(
+            "invalid ProgID '{prog_id}': reserved or malformed HKCR class name"
+        )));
+    }
+    Ok(prog_id)
+}
+
+/// Validate a braced COM CLSID (`{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`).
+pub fn validate_clsid_braced(clsid: &str) -> Sys2RustResult<&str> {
+    let b = clsid.as_bytes();
+    let ok = b.len() == 38
+        && b[0] == b'{'
+        && b[37] == b'}'
+        && b[9] == b'-'
+        && b[14] == b'-'
+        && b[19] == b'-'
+        && b[24] == b'-'
+        && b.iter().enumerate().all(|(i, &ch)| match i {
+            0 | 9 | 14 | 19 | 24 | 37 => true,
+            _ => ch.is_ascii_hexdigit(),
+        });
+    if !ok {
+        return Err(Sys2RustError::InvalidArgument(format!(
+            "invalid CLSID '{clsid}': expected braced GUID '{{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}}'"
+        )));
+    }
+    Ok(clsid)
+}
+
+/// Validate and expand a context-menu key into allowed `HKCR\<ftype>\shell\<verb>` subkey candidates.
+pub fn validate_menu_key_targets(menu_key: &str) -> Sys2RustResult<Vec<String>> {
+    if menu_key.is_empty()
+        || menu_key != menu_key.trim()
+        || menu_key.contains('/')
+        || menu_key.contains("..")
+        || menu_key.contains('\0')
+        || menu_key.chars().any(char::is_control)
+    {
+        return Err(Sys2RustError::InvalidArgument(format!(
+            "invalid menu_key '{menu_key}': traversal, forward slashes, NUL, and control characters are forbidden"
+        )));
+    }
+
+    let stripped = if menu_key
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"HKCR\"))
+    {
+        &menu_key[5..]
+    } else {
+        menu_key
+    };
+
+    if stripped.contains('\\') {
+        let parts: Vec<&str> = stripped.split('\\').collect();
+        if parts.len() != 3 || !parts[1].eq_ignore_ascii_case("shell") {
+            return Err(Sys2RustError::InvalidArgument(format!(
+                "invalid menu_key '{menu_key}': qualified paths must match '<file_type>\\shell\\<verb>'"
+            )));
+        }
+        let ftype = parts[0];
+        let valid_ftype = ftype == "*"
+            || ftype.eq_ignore_ascii_case("Directory")
+            || ftype.eq_ignore_ascii_case("Folder")
+            || validate_file_extension(ftype).is_ok()
+            || validate_prog_id(ftype).is_ok();
+        if !valid_ftype {
+            return Err(Sys2RustError::InvalidArgument(format!(
+                "invalid file type segment '{ftype}' in menu_key '{menu_key}'"
+            )));
+        }
+        let verb = validate_registry_segment(parts[2], "menu verb")?;
+        return Ok(vec![format!(r"{ftype}\shell\{verb}")]);
+    }
+
+    let verb = validate_registry_segment(stripped, "menu verb")?;
+    Ok(["*", "Directory", "Folder"]
+        .into_iter()
+        .map(|ft| format!(r"{ft}\shell\{verb}"))
+        .collect())
+}
+
+/// Validate a single-segment application name under `HKCR\Applications\<app_name>`.
+pub fn validate_openwith_app(app_name: &str) -> Sys2RustResult<&str> {
+    validate_registry_segment(app_name, "OpenWith application name")?;
+    if app_name.contains(':') {
+        return Err(Sys2RustError::InvalidArgument(format!(
+            "invalid OpenWith application name '{app_name}': ':' is forbidden"
+        )));
+    }
+    Ok(app_name)
+}
+
+/// Validate a single-segment URL protocol scheme name under `HKCR\<protocol>`.
+pub fn validate_url_protocol(protocol: &str) -> Sys2RustResult<&str> {
+    validate_registry_segment(protocol, "URL protocol")?;
+    if protocol.len() > 64
+        || !protocol.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+        || !protocol
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        || protocol.eq_ignore_ascii_case("CLSID")
+        || protocol.eq_ignore_ascii_case("Applications")
+        || protocol.eq_ignore_ascii_case("Directory")
+        || protocol.eq_ignore_ascii_case("Folder")
+        || protocol.eq_ignore_ascii_case("Drive")
+    {
+        return Err(Sys2RustError::InvalidArgument(format!(
+            "invalid URL protocol '{protocol}': expected single RFC3986 scheme name"
+        )));
+    }
+    Ok(protocol)
+}
+
+/// Resolve a desktop icon profile name strictly under
+/// `<config_dir>/sys2rust/desktop_profiles/<profile>.ini`, rejecting any path traversal or external paths.
+pub fn resolve_desktop_profile_path(profile: &str) -> Sys2RustResult<PathBuf> {
     let trimmed = profile.trim();
-    let p = Path::new(trimmed);
-    if p.exists()
-        || p.is_absolute()
+    if trimmed.is_empty()
+        || trimmed.len() > 128
         || trimmed.contains('/')
         || trimmed.contains('\\')
-        || trimmed.to_ascii_lowercase().ends_with(".ini")
+        || trimmed.contains(':')
+        || trimmed.contains("..")
+        || trimmed.contains('\0')
+        || trimmed.chars().any(char::is_control)
+        || Path::new(trimmed).is_absolute()
     {
-        return p.to_path_buf();
+        return Err(Sys2RustError::InvalidArgument(format!(
+            "invalid desktop profile '{profile}': must be a profile name inside desktop_profiles/ without path separators or traversal"
+        )));
     }
-    let base = dirs::config_dir().unwrap_or_else(std::env::temp_dir);
-    base.join("sys2rust")
-        .join("desktop_profiles")
-        .join(format!("{trimmed}.ini"))
+
+    let stem = if trimmed
+        .len()
+        .checked_sub(4)
+        .and_then(|idx| trimmed.get(idx..))
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(".ini"))
+    {
+        &trimmed[..trimmed.len() - 4]
+    } else {
+        trimmed
+    };
+
+    if stem.is_empty()
+        || stem == "."
+        || stem.starts_with('.')
+        || stem.ends_with('.')
+        || !stem
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' ' | '.'))
+    {
+        return Err(Sys2RustError::InvalidArgument(format!(
+            "invalid desktop profile name '{profile}'"
+        )));
+    }
+
+    let base_dir = dirs::config_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("sys2rust")
+        .join("desktop_profiles");
+    let resolved = base_dir.join(format!("{stem}.ini"));
+    if resolved.parent() != Some(base_dir.as_path()) {
+        return Err(Sys2RustError::InvalidArgument(format!(
+            "desktop profile '{profile}' resolves outside desktop_profiles/"
+        )));
+    }
+    Ok(resolved)
+}
+
+#[cfg(test)]
+mod validator_tests {
+    use super::*;
+
+    #[test]
+    fn hkcr_validators_accept_legitimate_inputs_and_block_subkey_hijacking() {
+        assert_eq!(validate_file_extension(".txt").unwrap(), ".txt");
+        assert_eq!(validate_file_extension(".c++").unwrap(), ".c++");
+        for bad in [
+            "",
+            "txt",
+            ".",
+            "..",
+            ".txt\\shell\\open\\command",
+            "exefile\\shell\\open\\command",
+            ".a/b",
+            ".a..b",
+            ".a\0b",
+            ".a\nb",
+            ".a.",
+        ] {
+            assert!(
+                validate_file_extension(bad).is_err(),
+                "expected rejection for ext {bad:?}"
+            );
+        }
+
+        assert_eq!(validate_prog_id("txtfile").unwrap(), "txtfile");
+        assert_eq!(validate_prog_id("RustSourceFile.1").unwrap(), "RustSourceFile.1");
+        for bad in [
+            "",
+            "exefile\\shell\\open\\command",
+            "CLSID",
+            "*",
+            ".txt",
+            "../evil",
+            "a/b",
+            "a\0b",
+        ] {
+            assert!(validate_prog_id(bad).is_err(), "expected rejection for prog_id {bad:?}");
+        }
+
+        assert_eq!(
+            validate_clsid_braced("{23170F69-40C1-278A-1000-000100020000}").unwrap(),
+            "{23170F69-40C1-278A-1000-000100020000}"
+        );
+        for bad in [
+            "",
+            "23170F69-40C1-278A-1000-000100020000",
+            "{23170F69-40C1-278A-1000-000100020000}\\InprocServer32",
+            "{ZZZZZZZZ-40C1-278A-1000-000100020000}",
+            "{..}",
+        ] {
+            assert!(
+                validate_clsid_braced(bad).is_err(),
+                "expected rejection for clsid {bad:?}"
+            );
+        }
+
+        assert_eq!(
+            validate_menu_key_targets("VSCode").unwrap(),
+            vec![r"*\shell\VSCode", r"Directory\shell\VSCode", r"Folder\shell\VSCode"]
+        );
+        assert_eq!(
+            validate_menu_key_targets(r"HKCR\*\shell\VSCode").unwrap(),
+            vec![r"*\shell\VSCode"]
+        );
+        for bad in [
+            "",
+            r"exefile\shell\open\command",
+            r"HKCR\exefile\shell\open\command",
+            r"CLSID\{11111111-2222-3333-4444-555555555555}\InprocServer32",
+            r"*\not_shell\VSCode",
+            "../evil",
+            "a/b",
+            "verb\0",
+        ] {
+            assert!(
+                validate_menu_key_targets(bad).is_err(),
+                "expected rejection for menu_key {bad:?}"
+            );
+        }
+
+        assert_eq!(validate_openwith_app("notepad.exe").unwrap(), "notepad.exe");
+        for bad in [
+            "",
+            r"notepad.exe\shell\open\command",
+            "../a.exe",
+            "a/b.exe",
+            "C:a.exe",
+            "a\0",
+        ] {
+            assert!(
+                validate_openwith_app(bad).is_err(),
+                "expected rejection for app {bad:?}"
+            );
+        }
+
+        assert_eq!(validate_url_protocol("customproto").unwrap(), "customproto");
+        assert_eq!(validate_url_protocol("my-app+v2.0").unwrap(), "my-app+v2.0");
+        for bad in [
+            "",
+            r"exefile\shell\open\command",
+            "CLSID",
+            "Applications",
+            "123proto",
+            "proto/sub",
+            "proto..bad",
+            "proto\0",
+        ] {
+            assert!(
+                validate_url_protocol(bad).is_err(),
+                "expected rejection for protocol {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_profile_path_rejects_traversal_and_external_paths() {
+        let p = resolve_desktop_profile_path("Workstation").unwrap();
+        assert!(p.ends_with(Path::new("desktop_profiles").join("Workstation.ini")));
+
+        let p_ini = resolve_desktop_profile_path("Workstation.ini").unwrap();
+        assert_eq!(p, p_ini);
+
+        for bad in [
+            "",
+            "../outside",
+            "..\\outside.ini",
+            "/etc/passwd",
+            r"C:\Windows\win.ini",
+            "sub/profile",
+            "sub\\profile",
+            ".hidden",
+            "name\0bad",
+        ] {
+            assert!(
+                resolve_desktop_profile_path(bad).is_err(),
+                "expected traversal/path rejection for {bad:?}"
+            );
+        }
+    }
 }

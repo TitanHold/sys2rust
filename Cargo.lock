@@ -3293,6 +3293,7 @@ dependencies = [
  "sys2rust-pe",
  "sys2rust-proc",
  "sys2rust-shell",
+ "tempfile",
  "tracing",
 ]
 

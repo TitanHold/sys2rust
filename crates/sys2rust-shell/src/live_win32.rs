@@ -3,7 +3,7 @@ use std::mem::size_of;
 use std::path::Path;
 
 use chrono::Utc;
-use sys2rust_core::{Sys2RustConfig, Sys2RustError, Sys2RustResult};
+use sys2rust_core::{AlignedBuf, Sys2RustConfig, Sys2RustError, Sys2RustResult};
 use winreg::RegKey;
 use winreg::enums::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
 
@@ -38,7 +38,8 @@ use crate::backend::{
 };
 use crate::parsers::{
     decode_startup_approved, encode_startup_approved, parse_desktop_icons_ini, parse_tray_notify_stream,
-    resolve_desktop_profile_path, validate_privacy_categories,
+    resolve_desktop_profile_path, validate_clsid_braced, validate_file_extension, validate_menu_key_targets,
+    validate_openwith_app, validate_privacy_categories, validate_prog_id, validate_url_protocol,
 };
 
 pub struct LiveWin32ShellBackend {
@@ -78,7 +79,7 @@ fn query_file_ver(path: &str) -> (String, String, String, String, String, String
         if sz == 0 {
             return Default::default();
         }
-        let mut buf = vec![0u8; sz as usize];
+        let mut buf = AlignedBuf::zeroed(sz as usize);
         if GetFileVersionInfoW(PCWSTR(wide.as_ptr()), Some(0), sz, buf.as_mut_ptr().cast()).is_err() {
             return Default::default();
         }
@@ -87,11 +88,10 @@ fn query_file_ver(path: &str) -> (String, String, String, String, String, String
             let mut ptr: *mut c_void = std::ptr::null_mut();
             let mut len = 0u32;
             if VerQueryValueW(buf.as_ptr().cast(), PCWSTR(sub.as_ptr()), &mut ptr, &mut len).as_bool()
-                && !ptr.is_null()
                 && len > 0
+                && let Some(units) = buf.read_u16_from_ptr(ptr, len as usize)
             {
-                let sl = std::slice::from_raw_parts(ptr.cast::<u16>(), len as usize);
-                wchar_z_to_string(sl)
+                wchar_z_to_string(&units)
             } else {
                 String::new()
             }
@@ -1091,6 +1091,7 @@ impl ShellBackend for LiveWin32ShellBackend {
     }
 
     fn toggle_shellex(&self, clsid: &str, enable: bool, dry_run: bool) -> Sys2RustResult<String> {
+        let clsid = validate_clsid_braced(clsid)?;
         if dry_run {
             return Ok(format!("[dry-run] would set ShellEx '{clsid}' enabled={enable}"));
         }
@@ -1113,20 +1114,11 @@ impl ShellBackend for LiveWin32ShellBackend {
     }
 
     fn toggle_menu(&self, menu_key: &str, enable: bool, dry_run: bool) -> Sys2RustResult<String> {
+        let candidates = validate_menu_key_targets(menu_key)?;
         if dry_run {
             return Ok(format!("[dry-run] would set shell menu '{menu_key}' enabled={enable}"));
         }
         let hkcr = RegKey::predef(HKEY_CLASSES_ROOT);
-        let candidates: Vec<String> = if let Some(stripped) = menu_key.strip_prefix(r"HKCR\") {
-            vec![stripped.to_string()]
-        } else if menu_key.contains('\\') {
-            vec![menu_key.to_string()]
-        } else {
-            ["*", "Directory", "Folder"]
-                .into_iter()
-                .map(|ft| format!(r"{ft}\shell\{menu_key}"))
-                .collect()
-        };
 
         let target_path = candidates
             .into_iter()
@@ -1150,6 +1142,7 @@ impl ShellBackend for LiveWin32ShellBackend {
     }
 
     fn toggle_menu_new(&self, extension: &str, enable: bool, dry_run: bool) -> Sys2RustResult<String> {
+        let extension = validate_file_extension(extension)?;
         if dry_run {
             return Ok(format!("[dry-run] would set ShellNew '{extension}' enabled={enable}"));
         }
@@ -1172,6 +1165,7 @@ impl ShellBackend for LiveWin32ShellBackend {
     }
 
     fn edit_filetype(&self, extension: &str, description: &str, dry_run: bool) -> Sys2RustResult<String> {
+        let extension = validate_file_extension(extension)?;
         if dry_run {
             return Ok(format!("[dry-run] would set '{extension}' description='{description}'"));
         }
@@ -1180,12 +1174,13 @@ impl ShellBackend for LiveWin32ShellBackend {
             .open_subkey_with_flags(extension, KEY_READ | KEY_WRITE)
             .map_err(|e| map_reg_err("RegOpenKey(HKCR\\ext)", e))?;
         let type_name: String = ext_key.get_value("").unwrap_or_default();
-        if !type_name.is_empty()
-            && let Ok(tk) = hkcr.open_subkey_with_flags(&type_name, KEY_READ | KEY_WRITE)
-        {
-            tk.set_value("", &description)
-                .map_err(|e| map_reg_err("RegSetValue(ProgID)", e))?;
-            return Ok(format!("updated '{type_name}' ({extension}) description"));
+        if !type_name.is_empty() {
+            let safe_prog_id = validate_prog_id(&type_name)?;
+            if let Ok(tk) = hkcr.open_subkey_with_flags(safe_prog_id, KEY_READ | KEY_WRITE) {
+                tk.set_value("", &description)
+                    .map_err(|e| map_reg_err("RegSetValue(ProgID)", e))?;
+                return Ok(format!("updated '{safe_prog_id}' ({extension}) description"));
+            }
         }
         ext_key
             .set_value("", &description)
@@ -1194,6 +1189,7 @@ impl ShellBackend for LiveWin32ShellBackend {
     }
 
     fn toggle_openwith(&self, app_name: &str, enable: bool, dry_run: bool) -> Sys2RustResult<String> {
+        let app_name = validate_openwith_app(app_name)?;
         if dry_run {
             return Ok(format!("[dry-run] would set OpenWith '{app_name}' enabled={enable}"));
         }
@@ -1260,6 +1256,7 @@ impl ShellBackend for LiveWin32ShellBackend {
     }
 
     fn toggle_url_proto(&self, protocol: &str, enable: bool, dry_run: bool) -> Sys2RustResult<String> {
+        let protocol = validate_url_protocol(protocol)?;
         if dry_run {
             return Ok(format!(
                 "[dry-run] would set URL protocol '{protocol}' enabled={enable}"
@@ -1333,7 +1330,7 @@ impl ShellBackend for LiveWin32ShellBackend {
     }
 
     fn restore_desktop_icons(&self, profile: &str, dry_run: bool) -> Sys2RustResult<String> {
-        let profile_path = resolve_desktop_profile_path(profile);
+        let profile_path = resolve_desktop_profile_path(profile)?;
         if dry_run {
             return Ok(format!(
                 "[dry-run] would restore desktop icons for profile '{}' ({}) via LVM_SETITEMPOSITION (MAKELPARAM)",

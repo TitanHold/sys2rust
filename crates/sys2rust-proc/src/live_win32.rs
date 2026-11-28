@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use sys2rust_core::binary::{
     decode_utf16le_nul, encode_hex_lower, filetime_to_datetime, read_i32_le, read_u32_le, read_u64_le,
 };
-use sys2rust_core::{Sys2RustConfig, Sys2RustError, Sys2RustResult, enable_se_debug_privilege};
+use sys2rust_core::{AlignedBuf, Sys2RustConfig, Sys2RustError, Sys2RustResult, enable_se_debug_privilege};
 use windows::Wdk::Foundation::{NtQueryObject, OBJECT_INFORMATION_CLASS, ObjectTypeInformation};
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS};
 use windows::Wdk::System::Threading::{
@@ -16,8 +16,9 @@ use windows::Wdk::System::Threading::{
     THREADINFOCLASS,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, DBG_CONTINUE, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED,
-    FILETIME, HANDLE, HWND, LPARAM, MAX_PATH, NTSTATUS, WIN32_ERROR,
+    CloseHandle, DBG_CONTINUE, DBG_EXCEPTION_NOT_HANDLED, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS,
+    DuplicateHandle, ERROR_ACCESS_DENIED, EXCEPTION_BREAKPOINT, FILETIME, HANDLE, HWND, LPARAM, MAX_PATH, NTSTATUS,
+    WIN32_ERROR,
 };
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, LookupAccountSidW, SID_NAME_USE, TOKEN_QUERY,
@@ -27,19 +28,21 @@ use windows::Win32::Storage::FileSystem::{
     FILE_TYPE_PIPE, GetFileType, GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
 use windows::Win32::System::Diagnostics::Debug::{
-    CONTEXT, CloseThreadWaitChainSession, ContinueDebugEvent, DEBUG_EVENT, DebugActiveProcess, DebugActiveProcessStop,
-    GetThreadContext, GetThreadWaitChain, OpenThreadWaitChainSession, ReadProcessMemory, STACKFRAME64, StackWalk64,
+    CONTEXT, CREATE_PROCESS_DEBUG_EVENT, CloseThreadWaitChainSession, ContinueDebugEvent, DEBUG_EVENT,
+    DebugActiveProcess, DebugActiveProcessStop, DebugSetProcessKillOnExit, EXCEPTION_DEBUG_EVENT, GetThreadContext,
+    GetThreadWaitChain, LOAD_DLL_DEBUG_EVENT, OpenThreadWaitChainSession, ReadProcessMemory, STACKFRAME64, StackWalk64,
     SymFunctionTableAccess64, SymGetModuleBase64, SymInitialize, WAIT_CHAIN_THREAD_OPTIONS, WAITCHAIN_NODE_INFO,
     WCT_OBJECT_TYPE, WaitForDebugEventEx,
 };
 use windows::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, ENABLE_TRACE_PARAMETERS, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-    EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE,
-    EnableTraceEx2, OpenTraceW, PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME,
-    PROPERTY_DATA_DESCRIPTOR, ProcessTrace, PropertyStruct, StartTraceW, TDH_INTYPE_ANSISTRING, TDH_INTYPE_FILETIME,
-    TDH_INTYPE_HEXINT32, TDH_INTYPE_HEXINT64, TDH_INTYPE_INT8, TDH_INTYPE_INT16, TDH_INTYPE_INT32, TDH_INTYPE_INT64,
-    TDH_INTYPE_POINTER, TDH_INTYPE_SIZET, TDH_INTYPE_UINT8, TDH_INTYPE_UINT16, TDH_INTYPE_UINT32, TDH_INTYPE_UINT64,
-    TDH_INTYPE_UNICODESTRING, TRACE_EVENT_INFO, TdhGetEventInformation, TdhGetProperty, TdhGetPropertySize,
+    EVENT_PROPERTY_INFO, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES,
+    EVENT_TRACE_REAL_TIME_MODE, EnableTraceEx2, OpenTraceW, PROCESS_TRACE_MODE_EVENT_RECORD,
+    PROCESS_TRACE_MODE_REAL_TIME, PROPERTY_DATA_DESCRIPTOR, ProcessTrace, PropertyStruct, StartTraceW,
+    TDH_INTYPE_ANSISTRING, TDH_INTYPE_FILETIME, TDH_INTYPE_HEXINT32, TDH_INTYPE_HEXINT64, TDH_INTYPE_INT8,
+    TDH_INTYPE_INT16, TDH_INTYPE_INT32, TDH_INTYPE_INT64, TDH_INTYPE_POINTER, TDH_INTYPE_SIZET, TDH_INTYPE_UINT8,
+    TDH_INTYPE_UINT16, TDH_INTYPE_UINT32, TDH_INTYPE_UINT64, TDH_INTYPE_UNICODESTRING, TRACE_EVENT_INFO,
+    TdhGetEventInformation, TdhGetProperty, TdhGetPropertySize,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, HEAPENTRY32, HEAPLIST32, Heap32First, Heap32ListFirst, Heap32ListNext, Heap32Next,
@@ -66,6 +69,12 @@ use crate::backend::{
     RawEtwEvent, ThreadEntry, decode_kernel_file_events, decode_kernel_process_events, parse_peb_environment_block,
     query_with_timeout,
 };
+
+#[repr(C)]
+struct SystemHandleInformationExHeader {
+    number_of_handles: usize,
+    _reserved: usize,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -150,27 +159,32 @@ fn query_process_cmdline(handle: HANDLE) -> String {
         if needed == 0 || needed > 65_536 {
             return String::new();
         }
-        let mut buf = vec![0u8; needed as usize];
+        let mut buf = AlignedBuf::zeroed(needed as usize);
+        let mut returned = 0u32;
         let status = NtQueryInformationProcess(
             handle,
             ProcessCommandLineInformation,
             buf.as_mut_ptr().cast(),
             needed,
-            &mut needed,
+            &mut returned,
         );
-        if status.0 < 0 || buf.len() < size_of::<UnicodeString>() {
+        if status.0 < 0 {
             return String::new();
         }
-        let us = &*(buf.as_ptr().cast::<UnicodeString>());
-        let ptr = us.buffer;
+        let valid_len = if returned > 0 {
+            (returned as usize).min(buf.byte_len())
+        } else {
+            buf.byte_len()
+        };
+        let Some(us) = buf.as_ref_with_len::<UnicodeString>(valid_len) else {
+            return String::new();
+        };
         let byte_len = usize::from(us.length);
-        if ptr == 0 || byte_len == 0 {
+        if us.buffer == 0 || byte_len == 0 {
             return String::new();
         }
-        let base = buf.as_ptr() as usize;
-        if ptr >= base && ptr + byte_len <= base + buf.len() {
-            let off = ptr - base;
-            decode_utf16le_nul(&buf[off..off + byte_len])
+        if let Some(off) = buf.offset_of_ptr_within(us.buffer, byte_len, valid_len) {
+            decode_utf16le_nul(&buf.as_bytes()[off..off + byte_len])
         } else {
             String::new()
         }
@@ -187,29 +201,32 @@ fn query_process_user_and_il(handle: HANDLE) -> (String, String) {
         let mut user_str = String::new();
         let mut len = 0u32;
         let _ = GetTokenInformation(tok, TokenUser, None, 0, &mut len);
-        if len > 0 {
-            let mut buf = vec![0u8; len as usize];
-            if GetTokenInformation(tok, TokenUser, Some(buf.as_mut_ptr().cast()), len, &mut len).is_ok() {
-                let tu = &*(buf.as_ptr().cast::<TOKEN_USER>());
-                let mut name = [0u16; 128];
-                let mut name_len = name.len() as u32;
-                let mut domain = [0u16; 128];
-                let mut dom_len = domain.len() as u32;
-                let mut use_kind = SID_NAME_USE::default();
-                if LookupAccountSidW(
-                    None,
-                    tu.User.Sid,
-                    Some(PWSTR(name.as_mut_ptr())),
-                    &mut name_len,
-                    Some(PWSTR(domain.as_mut_ptr())),
-                    &mut dom_len,
-                    &mut use_kind,
-                )
-                .is_ok()
-                {
-                    let d = String::from_utf16_lossy(&domain[..dom_len as usize]);
-                    let n = String::from_utf16_lossy(&name[..name_len as usize]);
-                    user_str = if d.is_empty() { n } else { format!("{d}\\{n}") };
+        if len as usize >= size_of::<TOKEN_USER>() {
+            let mut buf = AlignedBuf::zeroed(len as usize);
+            let mut ret_len = 0u32;
+            if GetTokenInformation(tok, TokenUser, Some(buf.as_mut_ptr().cast()), len, &mut ret_len).is_ok() {
+                let valid_len = (ret_len as usize).min(buf.byte_len());
+                if let Some(tu) = buf.as_ref_with_len::<TOKEN_USER>(valid_len) {
+                    let mut name = [0u16; 128];
+                    let mut name_len = name.len() as u32;
+                    let mut domain = [0u16; 128];
+                    let mut dom_len = domain.len() as u32;
+                    let mut use_kind = SID_NAME_USE::default();
+                    if LookupAccountSidW(
+                        None,
+                        tu.User.Sid,
+                        Some(PWSTR(name.as_mut_ptr())),
+                        &mut name_len,
+                        Some(PWSTR(domain.as_mut_ptr())),
+                        &mut dom_len,
+                        &mut use_kind,
+                    )
+                    .is_ok()
+                    {
+                        let d = String::from_utf16_lossy(&domain[..(dom_len as usize).min(domain.len())]);
+                        let n = String::from_utf16_lossy(&name[..(name_len as usize).min(name.len())]);
+                        user_str = if d.is_empty() { n } else { format!("{d}\\{n}") };
+                    }
                 }
             }
         }
@@ -217,30 +234,35 @@ fn query_process_user_and_il(handle: HANDLE) -> (String, String) {
         let mut il_str = "Unknown".to_string();
         let mut il_len = 0u32;
         let _ = GetTokenInformation(tok, TokenIntegrityLevel, None, 0, &mut il_len);
-        if il_len > 0 {
-            let mut buf = vec![0u8; il_len as usize];
+        if il_len as usize >= size_of::<windows::Win32::Security::SID_AND_ATTRIBUTES>() {
+            let mut buf = AlignedBuf::zeroed(il_len as usize);
+            let mut ret_il_len = 0u32;
             if GetTokenInformation(
                 tok,
                 TokenIntegrityLevel,
                 Some(buf.as_mut_ptr().cast()),
                 il_len,
-                &mut il_len,
+                &mut ret_il_len,
             )
             .is_ok()
             {
-                let sid = (*(buf.as_ptr().cast::<windows::Win32::Security::SID_AND_ATTRIBUTES>())).Sid;
-                let cnt_ptr = GetSidSubAuthorityCount(sid);
-                if !cnt_ptr.is_null() && *cnt_ptr > 0 {
-                    let rid = *GetSidSubAuthority(sid, u32::from(*cnt_ptr - 1));
-                    il_str = match rid {
-                        0x0000 => "Untrusted",
-                        0x1000 => "Low",
-                        0x2000 => "Medium",
-                        0x3000 => "High",
-                        0x4000 => "System",
-                        _ => "Protected",
+                let valid_len = (ret_il_len as usize).min(buf.byte_len());
+                if let Some(sa) = buf.as_ref_with_len::<windows::Win32::Security::SID_AND_ATTRIBUTES>(valid_len)
+                    && !sa.Sid.0.is_null()
+                {
+                    let cnt_ptr = GetSidSubAuthorityCount(sa.Sid);
+                    if !cnt_ptr.is_null() && *cnt_ptr > 0 {
+                        let rid = *GetSidSubAuthority(sa.Sid, u32::from(*cnt_ptr - 1));
+                        il_str = match rid {
+                            0x0000 => "Untrusted",
+                            0x1000 => "Low",
+                            0x2000 => "Medium",
+                            0x3000 => "High",
+                            0x4000 => "System",
+                            _ => "Protected",
+                        }
+                        .to_string();
                     }
-                    .to_string();
                 }
             }
         }
@@ -283,7 +305,7 @@ fn query_file_version_strings(path: &str) -> (String, String, String) {
         if sz == 0 {
             return (String::new(), String::new(), String::new());
         }
-        let mut buf = vec![0u8; sz as usize];
+        let mut buf = AlignedBuf::zeroed(sz as usize);
         if GetFileVersionInfoW(
             windows::core::PCWSTR(wide.as_ptr()),
             Some(0),
@@ -306,9 +328,8 @@ fn query_file_version_strings(path: &str) -> (String, String, String) {
         )
         .as_bool()
             && trans_len >= 4
-            && !trans_ptr.is_null()
+            && let Some(pair) = buf.read_u16_from_ptr(trans_ptr, 2)
         {
-            let pair = std::slice::from_raw_parts(trans_ptr.cast::<u16>(), 2);
             (pair[0], pair[1])
         } else {
             (0x0409, 0x04B0)
@@ -327,11 +348,10 @@ fn query_file_version_strings(path: &str) -> (String, String, String) {
                 &mut val_len,
             )
             .as_bool()
-                && !val_ptr.is_null()
                 && val_len > 0
+                && let Some(units) = buf.read_u16_from_ptr(val_ptr, val_len as usize)
             {
-                let sl = std::slice::from_raw_parts(val_ptr.cast::<u16>(), val_len as usize);
-                wchar_slice_to_string(sl)
+                wchar_slice_to_string(&units)
             } else {
                 String::new()
             }
@@ -343,25 +363,29 @@ fn query_file_version_strings(path: &str) -> (String, String, String) {
 
 fn query_object_type_name(dup: HANDLE) -> String {
     unsafe {
-        let mut buf = vec![0u8; 512];
+        let mut buf = AlignedBuf::zeroed(512);
         let mut ret = 0u32;
         let status = NtQueryObject(
             Some(dup),
             ObjectTypeInformation,
             Some(buf.as_mut_ptr().cast()),
-            buf.len() as u32,
+            buf.byte_len() as u32,
             Some(&mut ret),
         );
-        if status.0 < 0 || buf.len() < size_of::<UnicodeString>() {
+        if status.0 < 0 {
             return String::new();
         }
-        let us = &*(buf.as_ptr().cast::<UnicodeString>());
+        let valid_len = if ret > 0 {
+            (ret as usize).min(buf.byte_len())
+        } else {
+            buf.byte_len()
+        };
+        let Some(us) = buf.as_ref_with_len::<UnicodeString>(valid_len) else {
+            return String::new();
+        };
         let byte_len = usize::from(us.length);
-        let ptr = us.buffer;
-        let base = buf.as_ptr() as usize;
-        if ptr >= base && ptr + byte_len <= base + buf.len() {
-            let off = ptr - base;
-            decode_utf16le_nul(&buf[off..off + byte_len])
+        if let Some(off) = buf.offset_of_ptr_within(us.buffer, byte_len, valid_len) {
+            decode_utf16le_nul(&buf.as_bytes()[off..off + byte_len])
         } else {
             String::new()
         }
@@ -383,28 +407,27 @@ fn query_object_name_sync(dup_raw: usize) -> Option<String> {
     let _guard = OwnedHandleGuard(HANDLE(dup_raw as *mut c_void));
     let dup = _guard.0;
     unsafe {
-        let mut buf = vec![0u8; 2048];
+        let mut buf = AlignedBuf::zeroed(2048);
         let mut ret = 0u32;
         let status = NtQueryObject(
             Some(dup),
             OBJECT_INFORMATION_CLASS(1), // ObjectNameInformation
             Some(buf.as_mut_ptr().cast()),
-            buf.len() as u32,
+            buf.byte_len() as u32,
             Some(&mut ret),
         );
-        if status.0 < 0 || buf.len() < size_of::<UnicodeString>() {
+        if status.0 < 0 {
             return None;
         }
-        let us = &*(buf.as_ptr().cast::<UnicodeString>());
-        let byte_len = usize::from(us.length);
-        let ptr = us.buffer;
-        let base = buf.as_ptr() as usize;
-        if ptr >= base && ptr + byte_len <= base + buf.len() {
-            let off = ptr - base;
-            Some(decode_utf16le_nul(&buf[off..off + byte_len]))
+        let valid_len = if ret > 0 {
+            (ret as usize).min(buf.byte_len())
         } else {
-            None
-        }
+            buf.byte_len()
+        };
+        let us = buf.as_ref_with_len::<UnicodeString>(valid_len)?;
+        let byte_len = usize::from(us.length);
+        let off = buf.offset_of_ptr_within(us.buffer, byte_len, valid_len)?;
+        Some(decode_utf16le_nul(&buf.as_bytes()[off..off + byte_len]))
     }
 }
 
@@ -457,12 +480,14 @@ struct EtwSessionSink {
     tdh_events: Mutex<Vec<TdhDecodedEvent>>,
 }
 
-unsafe fn read_tdh_string_at(buf: &[u8], offset: u32) -> String {
-    let off = offset as usize;
-    if offset == 0 || off >= buf.len() {
+fn read_tdh_string_at(buf: &AlignedBuf, offset: u32, valid_len: usize) -> String {
+    if offset == 0 {
         return String::new();
     }
-    decode_utf16le_nul(&buf[off..])
+    let Some(wide) = buf.read_utf16_nul_within(offset as usize, valid_len) else {
+        return String::new();
+    };
+    wchar_slice_to_string(&wide)
 }
 
 unsafe fn extract_tdh_event(
@@ -477,34 +502,37 @@ unsafe fn extract_tdh_event(
         if info_sz == 0 || (st != 0 && st != 122) {
             return None;
         }
-        let mut buf = vec![0u8; info_sz as usize];
+        let mut buf = AlignedBuf::zeroed(info_sz as usize);
+        let mut out_sz = info_sz;
         let info_ptr = buf.as_mut_ptr().cast::<TRACE_EVENT_INFO>();
-        if TdhGetEventInformation(rec, None, Some(info_ptr), &mut info_sz) != 0 {
+        if TdhGetEventInformation(rec, None, Some(info_ptr), &mut out_sz) != 0 {
             return None;
         }
-        let info = &*info_ptr;
-        let task_name = read_tdh_string_at(&buf, info.TaskNameOffset);
-        let opcode_name = read_tdh_string_at(&buf, info.OpcodeNameOffset);
-        let count = (info.TopLevelPropertyCount as usize).min(64);
-        let prop_arr = info.EventPropertyInfoArray.as_ptr();
+        let valid_len = (out_sz as usize).min(buf.byte_len());
+        let info = buf.as_ref_with_len::<TRACE_EVENT_INFO>(valid_len)?;
+        let task_name = read_tdh_string_at(&buf, info.TaskNameOffset, valid_len);
+        let opcode_name = read_tdh_string_at(&buf, info.OpcodeNameOffset, valid_len);
+        let arr_off = std::mem::offset_of!(TRACE_EVENT_INFO, EventPropertyInfoArray);
+        let max_fit = valid_len.saturating_sub(arr_off) / size_of::<EVENT_PROPERTY_INFO>();
+        let count = (info.TopLevelPropertyCount as usize).min(64).min(max_fit);
+        let prop_slice = buf
+            .as_slice_at_with_len::<EVENT_PROPERTY_INFO>(arr_off, count, valid_len)
+            .unwrap_or(&[]);
         let mut props = BTreeMap::new();
 
-        for i in 0..count {
-            let epi = &*prop_arr.add(i);
+        for epi in prop_slice {
             if (epi.Flags.0 & PropertyStruct.0) != 0 {
                 continue;
             }
-            let name_off = epi.NameOffset as usize;
-            if name_off >= buf.len() {
+            let Some(name_wide) = buf.read_utf16_nul_within(epi.NameOffset as usize, valid_len) else {
                 continue;
-            }
-            let name = decode_utf16le_nul(&buf[name_off..]);
+            };
+            let name = wchar_slice_to_string(&name_wide);
             if name.is_empty() {
                 continue;
             }
-            let name_ptr = buf.as_ptr().add(name_off).cast::<u16>();
             let desc = PROPERTY_DATA_DESCRIPTOR {
-                PropertyName: name_ptr as u64,
+                PropertyName: name_wide.as_ptr() as u64,
                 ArrayIndex: u32::MAX,
                 Reserved: 0,
             };
@@ -623,6 +651,18 @@ unsafe extern "system" fn etw_record_callback(record: *mut EVENT_RECORD) {
     }
 }
 
+fn init_etw_properties(buf: &mut AlignedBuf) -> Option<*mut EVENT_TRACE_PROPERTIES> {
+    buf.zero_fill();
+    let total_bytes = buf.capacity_bytes() as u32;
+    let props = unsafe { buf.as_mut::<EVENT_TRACE_PROPERTIES>()? };
+    props.Wnode.BufferSize = total_bytes;
+    props.Wnode.Flags = 0x0002_0000; // WNODE_FLAG_TRACED_GUID
+    props.Wnode.ClientContext = 1; // QPC
+    props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+    props.LoggerNameOffset = size_of::<EVENT_TRACE_PROPERTIES>() as u32;
+    Some(props as *mut EVENT_TRACE_PROPERTIES)
+}
+
 fn run_etw_capture(
     session_name: &str,
     provider_guid: GUID,
@@ -631,26 +671,31 @@ fn run_etw_capture(
     let sink_ptr = Box::into_raw(Box::new(EtwSessionSink::default()));
     let name_w: Vec<u16> = session_name.encode_utf16().chain(std::iter::once(0)).collect();
     let prop_size = size_of::<EVENT_TRACE_PROPERTIES>() + name_w.len() * 2 + 128;
-    let mut prop_buf = vec![0u8; prop_size];
+    let mut stop_buf = AlignedBuf::zeroed(prop_size);
+    let mut prop_buf = AlignedBuf::zeroed(prop_size);
 
     unsafe {
-        let props = &mut *(prop_buf.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>());
-        props.Wnode.BufferSize = prop_size as u32;
-        props.Wnode.Flags = 0x0002_0000; // WNODE_FLAG_TRACED_GUID
-        props.Wnode.ClientContext = 1; // QPC
-        props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
-        props.LoggerNameOffset = size_of::<EVENT_TRACE_PROPERTIES>() as u32;
+        // Ensure stale session with same name is stopped first using a separate buffer so
+        // ControlTraceW(STOP) never corrupts the properties passed to StartTraceW.
+        if let Some(stop_props) = init_etw_properties(&mut stop_buf) {
+            let _ = ControlTraceW(
+                CONTROLTRACE_HANDLE::default(),
+                windows::core::PCWSTR(name_w.as_ptr()),
+                stop_props,
+                EVENT_TRACE_CONTROL_STOP,
+            );
+        }
 
-        // Ensure stale session with same name is stopped first
-        let _ = ControlTraceW(
-            CONTROLTRACE_HANDLE::default(),
-            windows::core::PCWSTR(name_w.as_ptr()),
-            props,
-            EVENT_TRACE_CONTROL_STOP,
-        );
+        let Some(start_props) = init_etw_properties(&mut prop_buf) else {
+            drop(Box::from_raw(sink_ptr));
+            return Err(Sys2RustError::SourceUnavailable {
+                source_name: "ETW Real-Time Session",
+                detail: "Failed to initialize aligned EVENT_TRACE_PROPERTIES buffer".to_string(),
+            });
+        };
 
         let mut trace_handle = CONTROLTRACE_HANDLE::default();
-        let err = StartTraceW(&mut trace_handle, windows::core::PCWSTR(name_w.as_ptr()), props);
+        let err = StartTraceW(&mut trace_handle, windows::core::PCWSTR(name_w.as_ptr()), start_props);
         if err == ERROR_ACCESS_DENIED {
             drop(Box::from_raw(sink_ptr));
             return Err(Sys2RustError::PermissionDenied {
@@ -678,12 +723,14 @@ fn run_etw_capture(
             None::<*const ENABLE_TRACE_PARAMETERS>,
         );
         if enable_err != WIN32_ERROR(0) {
-            let _ = ControlTraceW(
-                trace_handle,
-                windows::core::PCWSTR(name_w.as_ptr()),
-                props,
-                EVENT_TRACE_CONTROL_STOP,
-            );
+            if let Some(stop_props) = init_etw_properties(&mut stop_buf) {
+                let _ = ControlTraceW(
+                    trace_handle,
+                    windows::core::PCWSTR(name_w.as_ptr()),
+                    stop_props,
+                    EVENT_TRACE_CONTROL_STOP,
+                );
+            }
             drop(Box::from_raw(sink_ptr));
             return Err(Sys2RustError::SourceUnavailable {
                 source_name: "ETW EnableTraceEx2",
@@ -700,12 +747,14 @@ fn run_etw_capture(
 
         let consumer = OpenTraceW(&mut logfile);
         if consumer.Value == u64::MAX {
-            let _ = ControlTraceW(
-                trace_handle,
-                windows::core::PCWSTR(name_w.as_ptr()),
-                props,
-                EVENT_TRACE_CONTROL_STOP,
-            );
+            if let Some(stop_props) = init_etw_properties(&mut stop_buf) {
+                let _ = ControlTraceW(
+                    trace_handle,
+                    windows::core::PCWSTR(name_w.as_ptr()),
+                    stop_props,
+                    EVENT_TRACE_CONTROL_STOP,
+                );
+            }
             drop(Box::from_raw(sink_ptr));
             return Err(Sys2RustError::SourceUnavailable {
                 source_name: "ETW OpenTraceW",
@@ -719,12 +768,14 @@ fn run_etw_capture(
         });
 
         std::thread::sleep(std::time::Duration::from_millis(capture_ms.clamp(50, 2000)));
-        let _ = ControlTraceW(
-            trace_handle,
-            windows::core::PCWSTR(name_w.as_ptr()),
-            props,
-            EVENT_TRACE_CONTROL_STOP,
-        );
+        if let Some(stop_props) = init_etw_properties(&mut stop_buf) {
+            let _ = ControlTraceW(
+                trace_handle,
+                windows::core::PCWSTR(name_w.as_ptr()),
+                stop_props,
+                EVENT_TRACE_CONTROL_STOP,
+            );
+        }
         let _ = CloseTrace(consumer);
         let _ = worker.join();
 
@@ -1097,18 +1148,19 @@ impl ProcBackend for LiveProcBackend {
         let mut out = Vec::new();
         unsafe {
             let mut cap = 128 * 1024usize;
-            let mut buf = vec![0u8; cap];
+            let mut buf = AlignedBuf::zeroed(cap);
+            let mut ret;
             loop {
-                let mut ret = 0u32;
+                ret = 0u32;
                 let st = NtQuerySystemInformation(
                     SYSTEM_INFORMATION_CLASS(64), // SystemExtendedHandleInformation
                     buf.as_mut_ptr().cast(),
-                    buf.len() as u32,
+                    buf.byte_len() as u32,
                     &mut ret,
                 );
                 if st == NTSTATUS(0xC000_0004u32 as i32) && cap < 32 * 1024 * 1024 {
                     cap *= 2;
-                    buf.resize(cap, 0);
+                    buf.resize_zeroed(cap);
                     continue;
                 }
                 if st.0 < 0 {
@@ -1120,13 +1172,20 @@ impl ProcBackend for LiveProcBackend {
                 break;
             }
 
-            if buf.len() < 16 {
+            let valid_len = if ret > 0 {
+                (ret as usize).min(buf.byte_len())
+            } else {
+                buf.byte_len()
+            };
+            let header_size = size_of::<SystemHandleInformationExHeader>();
+            let Some(hdr) = buf.as_ref_with_len::<SystemHandleInformationExHeader>(valid_len) else {
                 return Ok(out);
-            }
-            let count = *(buf.as_ptr().cast::<usize>());
-            let entries_ptr = buf.as_ptr().add(16).cast::<SystemHandleTableEntryInfoEx>();
-            let max_entries = (buf.len() - 16) / size_of::<SystemHandleTableEntryInfoEx>();
-            let entries = std::slice::from_raw_parts(entries_ptr, count.min(max_entries));
+            };
+            let max_entries = valid_len.saturating_sub(header_size) / size_of::<SystemHandleTableEntryInfoEx>();
+            let count = hdr.number_of_handles.min(max_entries);
+            let entries = buf
+                .as_slice_at_with_len::<SystemHandleTableEntryInfoEx>(header_size, count, valid_len)
+                .unwrap_or(&[]);
 
             let Ok(h_proc) = OpenProcess(windows::Win32::System::Threading::PROCESS_DUP_HANDLE, false, filter) else {
                 return Err(Sys2RustError::PermissionDenied {
@@ -1629,7 +1688,7 @@ impl ProcBackend for LiveProcBackend {
                 )
                 .is_ok()
                 {
-                    current_dir = decode_utf16le_nul(&cd_buf);
+                    current_dir = decode_utf16le_nul(&cd_buf[..read_n.min(cd_buf.len())]);
                 }
             }
 
@@ -1767,6 +1826,11 @@ impl ProcBackend for LiveProcBackend {
     }
 
     fn attach_debugger_probe(&self, pid: u32, timeout_ms: u64, dry_run: bool) -> Sys2RustResult<Vec<DebugEventEntry>> {
+        if pid == 0 || pid == 4 || pid == std::process::id() {
+            return Err(Sys2RustError::InvalidArgument(format!(
+                "refusing to attach debugger to protected or self PID {pid}"
+            )));
+        }
         if dry_run {
             return Ok(vec![DebugEventEntry {
                 event_time: Utc::now(),
@@ -1777,24 +1841,56 @@ impl ProcBackend for LiveProcBackend {
                 detail: format!("[dry-run] would attach DebugActiveProcess to PID {pid} for {timeout_ms}ms"),
             }]);
         }
-        if pid == std::process::id() {
-            return Err(Sys2RustError::InvalidArgument(
-                "cannot attach debugger to self".to_string(),
-            ));
+
+        struct DebugAttachGuard(u32);
+        impl Drop for DebugAttachGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DebugActiveProcessStop(self.0);
+                }
+            }
         }
+
         unsafe {
             DebugActiveProcess(pid).map_err(|_| Sys2RustError::PermissionDenied {
                 operation: "DebugActiveProcess",
                 detail: format!("Cannot attach debugger to PID {pid}"),
                 hint: "Run elevated or target a non-protected child process".to_string(),
             })?;
+            let _detach_guard = DebugAttachGuard(pid);
+            // Prevent Windows from terminating the target process if we detach or panic.
+            let _ = DebugSetProcessKillOnExit(false);
+
             let mut events = Vec::new();
             let mut ev: DEBUG_EVENT = zeroed();
+            let mut saw_initial_breakpoint = false;
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.clamp(20, 2000));
             while std::time::Instant::now() < deadline && events.len() < 32 {
                 if WaitForDebugEventEx(&mut ev, 50).is_err() {
                     break;
                 }
+                let continue_status = if ev.dwDebugEventCode == EXCEPTION_DEBUG_EVENT {
+                    let ex_code = ev.u.Exception.ExceptionRecord.ExceptionCode;
+                    if !saw_initial_breakpoint && ex_code == EXCEPTION_BREAKPOINT {
+                        saw_initial_breakpoint = true;
+                        DBG_CONTINUE
+                    } else {
+                        DBG_EXCEPTION_NOT_HANDLED
+                    }
+                } else {
+                    if ev.dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT {
+                        let h_file = ev.u.CreateProcessInfo.hFile;
+                        if !h_file.is_invalid() && !h_file.0.is_null() {
+                            let _ = CloseHandle(h_file);
+                        }
+                    } else if ev.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT {
+                        let h_file = ev.u.LoadDll.hFile;
+                        if !h_file.is_invalid() && !h_file.0.is_null() {
+                            let _ = CloseHandle(h_file);
+                        }
+                    }
+                    DBG_CONTINUE
+                };
                 events.push(DebugEventEntry {
                     event_time: Utc::now(),
                     event_type: format!("DEBUG_EVENT_{}", ev.dwDebugEventCode.0),
@@ -1803,9 +1899,8 @@ impl ProcBackend for LiveProcBackend {
                     address: 0,
                     detail: "Captured via DebugActiveProcess".to_string(),
                 });
-                let _ = ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE);
+                let _ = ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, continue_status);
             }
-            let _ = DebugActiveProcessStop(pid);
             Ok(events)
         }
     }
