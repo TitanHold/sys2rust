@@ -195,6 +195,14 @@ pub struct DesktopIconItem {
     pub saved_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopIconPosition {
+    pub icon_name: String,
+    pub x: i32,
+    pub y: i32,
+    pub monitor: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrayIconItem {
     pub executable: String,
@@ -237,6 +245,14 @@ pub trait ShellBackend: Send + Sync {
     // Mutating operations
     fn toggle_startup(&self, entry_name: &str, enable: bool, dry_run: bool) -> Sys2RustResult<String>;
     fn delete_startup(&self, entry_name: &str, dry_run: bool) -> Sys2RustResult<String>;
+    fn restore_startup_run(
+        &self,
+        entry_name: &str,
+        location: &str,
+        command_line: &str,
+        disabled: bool,
+        dry_run: bool,
+    ) -> Sys2RustResult<String>;
     fn run_uninstall(&self, display_name: &str, quiet: bool, dry_run: bool) -> Sys2RustResult<String>;
     fn toggle_shellex(&self, clsid: &str, enable: bool, dry_run: bool) -> Sys2RustResult<String>;
     fn toggle_menu(&self, menu_key: &str, enable: bool, dry_run: bool) -> Sys2RustResult<String>;
@@ -246,7 +262,10 @@ pub trait ShellBackend: Send + Sync {
     fn clean_com_orphan(&self, dll_path: &str, dry_run: bool) -> Sys2RustResult<String>;
     fn toggle_url_proto(&self, protocol: &str, enable: bool, dry_run: bool) -> Sys2RustResult<String>;
     fn set_appcompat(&self, exe_path: &str, layers: &str, scope: &str, dry_run: bool) -> Sys2RustResult<String>;
+    fn delete_appcompat(&self, exe_path: &str, scope: &str, dry_run: bool) -> Sys2RustResult<String>;
     fn set_env_var(&self, scope: &str, name: &str, value: &str, dry_run: bool) -> Sys2RustResult<String>;
+    fn delete_env_var(&self, scope: &str, name: &str, dry_run: bool) -> Sys2RustResult<String>;
     fn restore_desktop_icons(&self, profile: &str, dry_run: bool) -> Sys2RustResult<String>;
+    fn apply_desktop_icons(&self, icons: &[DesktopIconPosition], dry_run: bool) -> Sys2RustResult<String>;
     fn clean_privacy(&self, categories: &[String], dry_run: bool) -> Sys2RustResult<String>;
 }

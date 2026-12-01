@@ -751,6 +751,155 @@ impl ActionCommand for HwServiceControlAction {
             "rollback_snapshot": snapshot,
         }))
     }
+
+    fn supports_rollback(&self) -> bool {
+        true
+    }
+
+    fn rollback(&self, snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
+        if snapshot.action != self.command_id() {
+            return Err(McpToolError::InvalidParams(format!(
+                "snapshot action '{}' does not match '{}'",
+                snapshot.action,
+                self.command_id()
+            )));
+        }
+        if !snapshot.restorable {
+            return Err(McpToolError::InvalidParams(format!(
+                "snapshot '{}' for '{}' is marked non-restorable",
+                snapshot.snapshot_id,
+                self.command_id()
+            )));
+        }
+        if snapshot.before_state.get("found").and_then(Value::as_bool) != Some(true) {
+            return Err(McpToolError::InvalidParams(
+                "cannot rollback hw_service_control: service was not found before execution".to_string(),
+            ));
+        }
+
+        let svc = snapshot
+            .before_state
+            .get("service_name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(snapshot.target.as_str());
+        if svc.trim().is_empty() {
+            return Err(McpToolError::InvalidParams(
+                "snapshot missing 'service_name' for hw_service_control".to_string(),
+            ));
+        }
+        let before_status = snapshot
+            .before_state
+            .get("status")
+            .and_then(Value::as_str)
+            .ok_or_else(|| McpToolError::InvalidParams("snapshot missing 'before_state.status'".to_string()))?;
+        let before_startup = snapshot
+            .before_state
+            .get("startup_type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| McpToolError::InvalidParams("snapshot missing 'before_state.startup_type'".to_string()))?;
+
+        let current = self
+            .backend
+            .list_services()?
+            .into_iter()
+            .find(|s| s.service_name.eq_ignore_ascii_case(svc))
+            .ok_or_else(|| McpToolError::NotFound(format!("service '{svc}'")))?;
+
+        let startup_changed = !current.startup_type.eq_ignore_ascii_case(before_startup);
+        let status_changed = !current.status.eq_ignore_ascii_case(before_status);
+        let drift_detected = startup_changed || status_changed;
+
+        let canonical_startup = if startup_changed {
+            match before_startup {
+                s if s.eq_ignore_ascii_case("Auto") => Some("Auto"),
+                s if s.eq_ignore_ascii_case("Manual") => Some("Manual"),
+                s if s.eq_ignore_ascii_case("Disabled") => Some("Disabled"),
+                other => {
+                    return Err(McpToolError::InvalidParams(format!(
+                        "cannot restore unsupported startup_type '{other}' for service '{svc}'"
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+
+        let status_verb = if status_changed {
+            if before_status.eq_ignore_ascii_case("Running") {
+                Some(if current.status.eq_ignore_ascii_case("Paused") {
+                    "resume"
+                } else {
+                    "start"
+                })
+            } else if before_status.eq_ignore_ascii_case("Stopped") {
+                Some("stop")
+            } else if before_status.eq_ignore_ascii_case("Paused") {
+                Some("pause")
+            } else {
+                return Err(McpToolError::InvalidParams(format!(
+                    "cannot restore unsupported status '{before_status}' for service '{svc}'"
+                )));
+            }
+        } else {
+            None
+        };
+
+        let mut plan = Vec::new();
+        if let Some(st) = canonical_startup {
+            plan.push(format!("control_service('{svc}', 'set_startup', Some('{st}'))"));
+        }
+        if let Some(verb) = status_verb {
+            plan.push(format!("control_service('{svc}', '{verb}', None)"));
+        }
+
+        let current_state = json!({
+            "service_name": current.service_name,
+            "display_name": current.display_name,
+            "status": current.status,
+            "startup_type": current.startup_type,
+            "pid": current.pid,
+        });
+
+        let msg = if !drift_detected {
+            format!(
+                "service '{svc}' already matches captured before_state (status={}, startup_type={})",
+                current.status, current.startup_type
+            )
+        } else if dry_run {
+            let mut msgs = Vec::new();
+            if let Some(st) = canonical_startup {
+                msgs.push(self.backend.control_service(svc, "set_startup", Some(st), true)?);
+            }
+            if let Some(verb) = status_verb {
+                msgs.push(self.backend.control_service(svc, verb, None, true)?);
+            }
+            msgs.join("; ")
+        } else {
+            // Restore startup_type BEFORE status because StartServiceW fails when a service is SERVICE_DISABLED.
+            let mut msgs = Vec::new();
+            if let Some(st) = canonical_startup {
+                msgs.push(self.backend.control_service(svc, "set_startup", Some(st), false)?);
+            }
+            if let Some(verb) = status_verb {
+                msgs.push(self.backend.control_service(svc, verb, None, false)?);
+            }
+            msgs.join("; ")
+        };
+
+        Ok(json!({
+            "status": "ok",
+            "dry_run": dry_run,
+            "action": self.command_id(),
+            "snapshot_id": snapshot.snapshot_id,
+            "target": snapshot.target,
+            "drift_detected": drift_detected,
+            "plan": plan,
+            "message": msg,
+            "before_state": snapshot.before_state,
+            "current_state": current_state,
+        }))
+    }
 }
 
 pub struct HwDeviceControlAction {
@@ -820,6 +969,84 @@ impl ActionCommand for HwDeviceControlAction {
             "dry_run": dry_run,
             "message": msg,
             "rollback_snapshot": snapshot,
+        }))
+    }
+
+    fn supports_rollback(&self) -> bool {
+        true
+    }
+
+    fn rollback(&self, snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
+        if snapshot.action != self.command_id() {
+            return Err(McpToolError::InvalidParams(format!(
+                "snapshot action '{}' does not match '{}'",
+                snapshot.action,
+                self.command_id()
+            )));
+        }
+        if !snapshot.restorable {
+            return Err(McpToolError::InvalidParams(format!(
+                "snapshot '{}' for '{}' is marked non-restorable",
+                snapshot.snapshot_id,
+                self.command_id()
+            )));
+        }
+        if snapshot.before_state.get("found").and_then(Value::as_bool) != Some(true) {
+            return Err(McpToolError::InvalidParams(
+                "cannot rollback hw_device_control: device was not found before execution".to_string(),
+            ));
+        }
+
+        let id = snapshot
+            .before_state
+            .get("instance_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(snapshot.target.as_str());
+        let before_connected = snapshot
+            .before_state
+            .get("connected")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| McpToolError::InvalidParams("snapshot missing 'before_state.connected'".to_string()))?;
+
+        let current = self
+            .backend
+            .list_devices()?
+            .into_iter()
+            .find(|d| d.instance_id.eq_ignore_ascii_case(id))
+            .ok_or_else(|| McpToolError::NotFound(format!("device '{id}'")))?;
+
+        let drift_detected = current.connected != before_connected;
+        let plan = if drift_detected {
+            vec![format!("control_device('{id}', enable={before_connected})")]
+        } else {
+            Vec::new()
+        };
+        let current_state = json!({
+            "instance_id": current.instance_id,
+            "device_name": current.device_name,
+            "status": current.status,
+            "connected": current.connected,
+            "problem_code": current.problem_code,
+        });
+
+        let msg = if !drift_detected {
+            format!("device '{id}' already matches captured before_state (connected={before_connected})")
+        } else {
+            self.backend.control_device(id, before_connected, dry_run)?
+        };
+
+        Ok(json!({
+            "status": "ok",
+            "dry_run": dry_run,
+            "action": self.command_id(),
+            "snapshot_id": snapshot.snapshot_id,
+            "target": snapshot.target,
+            "drift_detected": drift_detected,
+            "plan": plan,
+            "message": msg,
+            "before_state": snapshot.before_state,
+            "current_state": current_state,
         }))
     }
 }
@@ -896,6 +1123,99 @@ impl ActionCommand for HwTaskControlAction {
             "rollback_snapshot": snapshot,
         }))
     }
+
+    fn supports_rollback(&self) -> bool {
+        true
+    }
+
+    fn rollback(&self, snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
+        if snapshot.action != self.command_id() {
+            return Err(McpToolError::InvalidParams(format!(
+                "snapshot action '{}' does not match '{}'",
+                snapshot.action,
+                self.command_id()
+            )));
+        }
+        if !snapshot.restorable {
+            return Err(McpToolError::InvalidParams(format!(
+                "snapshot '{}' for '{}' is marked non-restorable",
+                snapshot.snapshot_id,
+                self.command_id()
+            )));
+        }
+        if snapshot.before_state.get("found").and_then(Value::as_bool) != Some(true) {
+            return Err(McpToolError::InvalidParams(
+                "cannot rollback hw_task_control: scheduled task was not found before execution".to_string(),
+            ));
+        }
+
+        let before_enabled = snapshot
+            .before_state
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| McpToolError::InvalidParams("snapshot missing 'before_state.enabled'".to_string()))?;
+
+        let derived_path = match (
+            snapshot.before_state.get("folder").and_then(Value::as_str),
+            snapshot.before_state.get("task_name").and_then(Value::as_str),
+        ) {
+            (Some(folder), Some(name)) => Some(format!("{}\\{}", folder.trim_end_matches('\\'), name)),
+            (_, Some(name)) => Some(name.to_string()),
+            _ => None,
+        };
+        let task_path = if !snapshot.target.trim().is_empty() {
+            snapshot.target.clone()
+        } else {
+            derived_path.clone().ok_or_else(|| {
+                McpToolError::InvalidParams("snapshot missing task target for hw_task_control".to_string())
+            })?
+        };
+
+        let current = self
+            .backend
+            .list_tasks()?
+            .into_iter()
+            .find(|t| {
+                let full = format!("{}\\{}", t.folder.trim_end_matches('\\'), t.task_name);
+                full.eq_ignore_ascii_case(&task_path)
+                    || t.task_name.eq_ignore_ascii_case(&task_path)
+                    || derived_path.as_deref().is_some_and(|dp| full.eq_ignore_ascii_case(dp))
+            })
+            .ok_or_else(|| McpToolError::NotFound(format!("scheduled task '{task_path}'")))?;
+
+        let drift_detected = current.enabled != before_enabled;
+        let verb = if before_enabled { "enable" } else { "disable" };
+        let plan = if drift_detected {
+            vec![format!("control_task('{task_path}', '{verb}')")]
+        } else {
+            Vec::new()
+        };
+        let current_state = json!({
+            "folder": current.folder,
+            "task_name": current.task_name,
+            "enabled": current.enabled,
+            "status": current.status,
+        });
+
+        let msg = if !drift_detected {
+            format!("scheduled task '{task_path}' already matches captured before_state (enabled={before_enabled})")
+        } else {
+            self.backend.control_task(&task_path, verb, dry_run)?
+        };
+
+        Ok(json!({
+            "status": "ok",
+            "dry_run": dry_run,
+            "action": self.command_id(),
+            "snapshot_id": snapshot.snapshot_id,
+            "target": snapshot.target,
+            "drift_detected": drift_detected,
+            "plan": plan,
+            "message": msg,
+            "before_state": snapshot.before_state,
+            "current_state": current_state,
+        }))
+    }
 }
 
 pub struct HwCodecControlAction {
@@ -964,6 +1284,97 @@ impl ActionCommand for HwCodecControlAction {
             "dry_run": dry_run,
             "message": msg,
             "rollback_snapshot": snapshot,
+        }))
+    }
+
+    fn supports_rollback(&self) -> bool {
+        true
+    }
+
+    fn rollback(&self, snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
+        if snapshot.action != self.command_id() {
+            return Err(McpToolError::InvalidParams(format!(
+                "snapshot action '{}' does not match '{}'",
+                snapshot.action,
+                self.command_id()
+            )));
+        }
+        if !snapshot.restorable {
+            return Err(McpToolError::InvalidParams(format!(
+                "snapshot '{}' for '{}' is marked non-restorable",
+                snapshot.snapshot_id,
+                self.command_id()
+            )));
+        }
+        if snapshot.before_state.get("found").and_then(Value::as_bool) != Some(true) {
+            return Err(McpToolError::InvalidParams(
+                "cannot rollback hw_codec_control: codec was not found before execution".to_string(),
+            ));
+        }
+
+        let before_disabled = snapshot
+            .before_state
+            .get("disabled")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| McpToolError::InvalidParams("snapshot missing 'before_state.disabled'".to_string()))?;
+        let codec_name = snapshot.before_state.get("codec_name").and_then(Value::as_str);
+        let clsid = snapshot
+            .before_state
+            .get("clsid")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let cid = if !snapshot.target.trim().is_empty() {
+            snapshot.target.as_str()
+        } else {
+            codec_name
+                .or(clsid)
+                .ok_or_else(|| McpToolError::InvalidParams("snapshot missing codec identifier".to_string()))?
+        };
+
+        let current = self
+            .backend
+            .list_codecs()?
+            .into_iter()
+            .find(|c| {
+                c.codec_name.eq_ignore_ascii_case(cid)
+                    || c.clsid.eq_ignore_ascii_case(cid)
+                    || codec_name.is_some_and(|n| c.codec_name.eq_ignore_ascii_case(n))
+                    || clsid.is_some_and(|id| c.clsid.eq_ignore_ascii_case(id))
+            })
+            .ok_or_else(|| McpToolError::NotFound(format!("codec '{cid}'")))?;
+
+        let drift_detected = current.disabled != before_disabled;
+        let enable_target = !before_disabled;
+        let plan = if drift_detected {
+            vec![format!("control_codec('{cid}', enable={enable_target})")]
+        } else {
+            Vec::new()
+        };
+        let current_state = json!({
+            "codec_name": current.codec_name,
+            "codec_type": current.codec_type,
+            "clsid": current.clsid,
+            "disabled": current.disabled,
+            "filename": current.filename,
+        });
+
+        let msg = if !drift_detected {
+            format!("codec '{cid}' already matches captured before_state (disabled={before_disabled})")
+        } else {
+            self.backend.control_codec(cid, enable_target, dry_run)?
+        };
+
+        Ok(json!({
+            "status": "ok",
+            "dry_run": dry_run,
+            "action": self.command_id(),
+            "snapshot_id": snapshot.snapshot_id,
+            "target": snapshot.target,
+            "drift_detected": drift_detected,
+            "plan": plan,
+            "message": msg,
+            "before_state": snapshot.before_state,
+            "current_state": current_state,
         }))
     }
 }
@@ -1152,5 +1563,181 @@ mod tests {
             );
             assert!(matches!(other, sys2rust_core::Sys2RustError::OsError { .. }));
         }
+    }
+
+    #[test]
+    fn hw_actions_roundtrip_rollback_and_rejections() {
+        let backend: Arc<dyn HwBackend> = Arc::new(MockHwBackend::new());
+        let store = Arc::new(RollbackStore::in_memory());
+        let mut reg = McpServerRegistry::new(PolicyMode::AllowMutating);
+        for a in all_hw_actions_with_rollback(Arc::clone(&backend), Arc::clone(&store)) {
+            reg.register_action(a);
+        }
+
+        // All 4 hw actions support rollback
+        for a in all_hw_actions(Arc::clone(&backend)) {
+            assert!(a.supports_rollback(), "{} should support rollback", a.command_id());
+        }
+
+        let exec_call = |reg: &McpServerRegistry, id: i64, name: &str, args: Value| {
+            let resp = reg
+                .handle_jsonrpc_request(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": args }
+                }))
+                .unwrap();
+            assert!(resp.get("error").is_none(), "call {name} failed: {resp}");
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+            let parsed: Value = serde_json::from_str(text).unwrap();
+            parsed["rollback_snapshot"].clone()
+        };
+        let rb_call = |reg: &McpServerRegistry, id: i64, snap: Value, dry_run: bool| {
+            reg.handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "guap/rollback",
+                "params": { "snapshot": snap, "confirm_destructive": true, "dry_run": dry_run }
+            }))
+            .unwrap()
+        };
+
+        // 1. hw_service_control: Spooler (Disabled + Stopped) -> set_startup Auto + start Running -> rollback restores startup_type BEFORE status
+        let svc_snap = exec_call(
+            &reg,
+            1,
+            "hw_service_control",
+            json!({
+                "service_name": "Spooler",
+                "action": "set_startup",
+                "startup_type": "Auto",
+                "confirm_destructive": true,
+                "dry_run": false
+            }),
+        );
+        let _svc_snap2 = exec_call(
+            &reg,
+            2,
+            "hw_service_control",
+            json!({
+                "service_name": "Spooler",
+                "action": "start",
+                "confirm_destructive": true,
+                "dry_run": false
+            }),
+        );
+        let spooler_mid = backend
+            .list_services()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.service_name == "Spooler")
+            .unwrap();
+        assert_eq!(spooler_mid.startup_type, "Auto");
+        assert_eq!(spooler_mid.status, "Running");
+
+        let svc_rb_dry = rb_call(&reg, 3, svc_snap.clone(), true);
+        assert!(svc_rb_dry.get("error").is_none());
+        assert_eq!(svc_rb_dry["result"]["structuredContent"]["drift_detected"], json!(true));
+        let plan_arr = svc_rb_dry["result"]["structuredContent"]["plan"].as_array().unwrap();
+        assert_eq!(plan_arr.len(), 2);
+        assert!(plan_arr[0].as_str().unwrap().contains("set_startup"));
+        assert!(plan_arr[1].as_str().unwrap().contains("stop"));
+        // Still mutated after dry_run=true
+        let spooler_after_dry = backend
+            .list_services()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.service_name == "Spooler")
+            .unwrap();
+        assert_eq!(spooler_after_dry.status, "Running");
+
+        let svc_rb_live = rb_call(&reg, 4, svc_snap, false);
+        assert!(svc_rb_live.get("error").is_none());
+        let spooler_restored = backend
+            .list_services()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.service_name == "Spooler")
+            .unwrap();
+        assert_eq!(spooler_restored.startup_type, "Disabled");
+        assert_eq!(spooler_restored.status, "Stopped");
+
+        // 2. hw_device_control
+        let dev_id = backend.list_devices().unwrap()[0].instance_id.clone();
+        let dev_snap = exec_call(
+            &reg,
+            5,
+            "hw_device_control",
+            json!({ "instance_id": dev_id, "enable": false, "confirm_destructive": true, "dry_run": false }),
+        );
+        assert!(!backend.list_devices().unwrap()[0].connected);
+        let dev_dry = rb_call(&reg, 6, dev_snap.clone(), true);
+        assert_eq!(dev_dry["result"]["structuredContent"]["drift_detected"], json!(true));
+        assert!(!backend.list_devices().unwrap()[0].connected);
+        let dev_live = rb_call(&reg, 7, dev_snap, false);
+        assert!(dev_live.get("error").is_none());
+        assert!(backend.list_devices().unwrap()[0].connected);
+
+        // 3. hw_task_control (disable -> rollback)
+        let task = backend.list_tasks().unwrap()[0].clone();
+        let task_path = format!("{}\\{}", task.folder.trim_end_matches('\\'), task.task_name);
+        let task_snap = exec_call(
+            &reg,
+            8,
+            "hw_task_control",
+            json!({ "task_path": task_path, "action": "disable", "confirm_destructive": true, "dry_run": false }),
+        );
+        assert!(!backend.list_tasks().unwrap()[0].enabled);
+        let task_dry = rb_call(&reg, 9, task_snap.clone(), true);
+        assert_eq!(task_dry["result"]["structuredContent"]["drift_detected"], json!(true));
+        assert!(!backend.list_tasks().unwrap()[0].enabled);
+        let task_live = rb_call(&reg, 10, task_snap, false);
+        assert!(task_live.get("error").is_none());
+        assert!(backend.list_tasks().unwrap()[0].enabled);
+
+        // 4. hw_task_control action="run" emits restorable=false and is rejected with -32602
+        let task_run_snap = exec_call(
+            &reg,
+            11,
+            "hw_task_control",
+            json!({ "task_path": task_path, "action": "run", "confirm_destructive": true, "dry_run": false }),
+        );
+        assert_eq!(task_run_snap["restorable"], json!(false));
+        let run_rb_err = rb_call(&reg, 12, task_run_snap, false);
+        assert_eq!(run_rb_err["error"]["code"], json!(-32602));
+
+        // 5. hw_codec_control
+        let codec_id = backend.list_codecs().unwrap()[0].codec_name.clone();
+        let codec_snap = exec_call(
+            &reg,
+            13,
+            "hw_codec_control",
+            json!({ "codec_id": codec_id, "enable": false, "confirm_destructive": true, "dry_run": false }),
+        );
+        assert!(backend.list_codecs().unwrap()[0].disabled);
+        let codec_dry = rb_call(&reg, 14, codec_snap.clone(), true);
+        assert_eq!(codec_dry["result"]["structuredContent"]["drift_detected"], json!(true));
+        assert!(backend.list_codecs().unwrap()[0].disabled);
+        let codec_live = rb_call(&reg, 15, codec_snap, false);
+        assert!(codec_live.get("error").is_none());
+        assert!(!backend.list_codecs().unwrap()[0].disabled);
+
+        // 6. found=false snapshot rejection directly via ActionCommand::rollback
+        let svc_action = all_hw_actions(Arc::clone(&backend))
+            .into_iter()
+            .find(|a| a.command_id() == "hw_service_control")
+            .unwrap();
+        let nf_snap = RollbackSnapshot::new(
+            "hw_service_control",
+            "MissingSvc",
+            json!({ "found": false, "service_name": "MissingSvc" }),
+            "n/a",
+            true,
+        );
+        assert!(matches!(
+            svc_action.rollback(&nf_snap, false),
+            Err(McpToolError::InvalidParams(_))
+        ));
     }
 }

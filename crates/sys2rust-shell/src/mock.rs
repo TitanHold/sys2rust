@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -5,15 +6,15 @@ use chrono::{TimeZone, Utc};
 use sys2rust_core::{Sys2RustError, Sys2RustResult};
 
 use crate::backend::{
-    AppCompatItem, AppxPkgItem, ComRegItem, DesktopIconItem, EnvVarItem, ExplorerExtItem, FileTypeItem,
-    LegacyUninstallItem, MsiPackageItem, MuiVerItem, OpenWithItem, PrivacyAuditItem, ShellBackend, ShellExtItem,
-    ShellMenuItem, ShellNewItem, StartupItem, TrayIconItem, UninstallItem, UrlProtoItem,
+    AppCompatItem, AppxPkgItem, ComRegItem, DesktopIconItem, DesktopIconPosition, EnvVarItem, ExplorerExtItem,
+    FileTypeItem, LegacyUninstallItem, MsiPackageItem, MuiVerItem, OpenWithItem, PrivacyAuditItem, ShellBackend,
+    ShellExtItem, ShellMenuItem, ShellNewItem, StartupItem, TrayIconItem, UninstallItem, UrlProtoItem,
 };
 use crate::parsers::{
-    decode_startup_approved, encode_startup_approved, parse_appx_manifest_xml, parse_desktop_icons_ini,
-    parse_tray_notify_stream, resolve_desktop_profile_path, rot13_str, serialize_desktop_icons_ini,
-    validate_clsid_braced, validate_file_extension, validate_menu_key_targets, validate_openwith_app,
-    validate_privacy_categories, validate_url_protocol,
+    decode_startup_approved, encode_startup_approved, extract_exe_from_cmdline, parse_appx_manifest_xml,
+    parse_desktop_icons_ini, parse_tray_notify_stream, resolve_desktop_profile_path, resolve_startup_run_location,
+    rot13_str, serialize_desktop_icons_ini, validate_clsid_braced, validate_file_extension, validate_menu_key_targets,
+    validate_openwith_app, validate_privacy_categories, validate_registry_segment, validate_url_protocol,
 };
 
 #[derive(Debug, Default)]
@@ -30,6 +31,7 @@ struct MockShellState {
     appcompat: Vec<AppCompatItem>,
     env_vars: Vec<EnvVarItem>,
     desktop_icons: Vec<DesktopIconItem>,
+    desktop_profiles: BTreeMap<String, Vec<DesktopIconItem>>,
     privacy_items: Vec<PrivacyAuditItem>,
     privacy_temp_dir: Option<PathBuf>,
 }
@@ -227,10 +229,25 @@ impl SyntheticShellBackend {
                 appcompat,
                 env_vars,
                 desktop_icons,
+                desktop_profiles: BTreeMap::new(),
                 privacy_items,
                 privacy_temp_dir: None,
             }),
         }
+    }
+
+    pub fn with_desktop_icons(self, icons: Vec<DesktopIconItem>) -> Self {
+        self.state.lock().unwrap().desktop_icons = icons;
+        self
+    }
+
+    pub fn with_desktop_profile(self, profile: impl Into<String>, icons: Vec<DesktopIconItem>) -> Self {
+        self.state
+            .lock()
+            .unwrap()
+            .desktop_profiles
+            .insert(profile.into().to_ascii_lowercase(), icons);
+        self
     }
 
     pub fn with_privacy_temp_dir(self, dir: PathBuf) -> Self {
@@ -408,6 +425,55 @@ impl ShellBackend for SyntheticShellBackend {
         Ok(format!("deleted startup '{entry_name}'"))
     }
 
+    fn restore_startup_run(
+        &self,
+        entry_name: &str,
+        location: &str,
+        command_line: &str,
+        disabled: bool,
+        dry_run: bool,
+    ) -> Sys2RustResult<String> {
+        let entry_name = validate_registry_segment(entry_name, "startup entry name")?;
+        let loc = resolve_startup_run_location(location)?;
+        if dry_run {
+            return Ok(format!(
+                "[dry-run] would restore {} startup Run '{entry_name}' = '{command_line}' (disabled={disabled})",
+                loc.hive_label
+            ));
+        }
+        let mut st = self.state.lock().unwrap();
+        let exe_path = extract_exe_from_cmdline(command_line);
+        if let Some(existing) = st
+            .startup
+            .iter_mut()
+            .find(|i| i.entry_name.eq_ignore_ascii_case(entry_name))
+        {
+            existing.item_type = format!("{} Run", loc.hive_label);
+            existing.command_line = command_line.to_string();
+            existing.exe_path = exe_path;
+            existing.location = location.to_string();
+            existing.disabled = disabled;
+            existing.user = loc.user_label.to_string();
+        } else {
+            st.startup.push(StartupItem {
+                entry_name: entry_name.to_string(),
+                item_type: format!("{} Run", loc.hive_label),
+                command_line: command_line.to_string(),
+                exe_path,
+                location: location.to_string(),
+                disabled,
+                user: loc.user_label.to_string(),
+                product_name: String::new(),
+                signed: false,
+                file_time: None,
+            });
+        }
+        Ok(format!(
+            "restored {} startup Run '{entry_name}' (disabled={disabled})",
+            loc.hive_label
+        ))
+    }
+
     fn run_uninstall(&self, display_name: &str, quiet: bool, dry_run: bool) -> Sys2RustResult<String> {
         let st = self.state.lock().unwrap();
         let Some(item) = st
@@ -549,6 +615,11 @@ impl ShellBackend for SyntheticShellBackend {
     }
 
     fn set_appcompat(&self, exe_path: &str, layers: &str, scope: &str, dry_run: bool) -> Sys2RustResult<String> {
+        if !scope.eq_ignore_ascii_case("HKCU") && !scope.eq_ignore_ascii_case("HKLM") {
+            return Err(Sys2RustError::InvalidArgument(format!(
+                "unknown AppCompat scope '{scope}'; expected HKCU or HKLM"
+            )));
+        }
         if dry_run {
             return Ok(format!(
                 "[dry-run] would set AppCompat '{layers}' for '{exe_path}' ({scope})"
@@ -558,7 +629,7 @@ impl ShellBackend for SyntheticShellBackend {
         if let Some(existing) = st
             .appcompat
             .iter_mut()
-            .find(|a| a.exe_path.eq_ignore_ascii_case(exe_path))
+            .find(|a| a.exe_path.eq_ignore_ascii_case(exe_path) && a.scope.eq_ignore_ascii_case(scope))
         {
             existing.layers = layers.to_string();
         } else {
@@ -573,7 +644,27 @@ impl ShellBackend for SyntheticShellBackend {
         Ok(format!("set AppCompat '{layers}' on '{exe_path}'"))
     }
 
+    fn delete_appcompat(&self, exe_path: &str, scope: &str, dry_run: bool) -> Sys2RustResult<String> {
+        if !scope.eq_ignore_ascii_case("HKCU") && !scope.eq_ignore_ascii_case("HKLM") {
+            return Err(Sys2RustError::InvalidArgument(format!(
+                "unknown AppCompat scope '{scope}'; expected HKCU or HKLM"
+            )));
+        }
+        if dry_run {
+            return Ok(format!("[dry-run] would delete AppCompat '{exe_path}' ({scope})"));
+        }
+        let mut st = self.state.lock().unwrap();
+        st.appcompat
+            .retain(|a| !(a.exe_path.eq_ignore_ascii_case(exe_path) && a.scope.eq_ignore_ascii_case(scope)));
+        Ok(format!("deleted AppCompat '{exe_path}' ({scope})"))
+    }
+
     fn set_env_var(&self, scope: &str, name: &str, value: &str, dry_run: bool) -> Sys2RustResult<String> {
+        if !scope.eq_ignore_ascii_case("User") && !scope.eq_ignore_ascii_case("System") {
+            return Err(Sys2RustError::InvalidArgument(format!(
+                "unknown env scope '{scope}'; expected User or System"
+            )));
+        }
         if dry_run {
             return Ok(format!("[dry-run] would set {scope} env var {name}={value}"));
         }
@@ -586,32 +677,94 @@ impl ShellBackend for SyntheticShellBackend {
             ev.value = value.to_string();
             ev.expanded_value = value.to_string();
         } else {
+            let registry_key = if scope.eq_ignore_ascii_case("System") {
+                r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment".to_string()
+            } else {
+                r"HKCU\Environment".to_string()
+            };
             st.env_vars.push(EnvVarItem {
                 scope: scope.to_string(),
                 name: name.to_string(),
                 value: value.to_string(),
                 expanded_value: value.to_string(),
-                registry_key: r"HKCU\Environment".to_string(),
+                registry_key,
             });
         }
         Ok(format!("set {scope} env var {name}"))
     }
 
+    fn delete_env_var(&self, scope: &str, name: &str, dry_run: bool) -> Sys2RustResult<String> {
+        if !scope.eq_ignore_ascii_case("User") && !scope.eq_ignore_ascii_case("System") {
+            return Err(Sys2RustError::InvalidArgument(format!(
+                "unknown env scope '{scope}'; expected User or System"
+            )));
+        }
+        if dry_run {
+            return Ok(format!("[dry-run] would delete {scope} env var {name}"));
+        }
+        let mut st = self.state.lock().unwrap();
+        st.env_vars
+            .retain(|e| !(e.scope.eq_ignore_ascii_case(scope) && e.name.eq_ignore_ascii_case(name)));
+        Ok(format!("deleted {scope} env var {name}"))
+    }
+
     fn restore_desktop_icons(&self, profile: &str, dry_run: bool) -> Sys2RustResult<String> {
-        let _ = resolve_desktop_profile_path(profile)?;
-        let icons = self.state.lock().unwrap().desktop_icons.clone();
-        let ini = serialize_desktop_icons_ini(profile, &icons);
+        let profile_path = resolve_desktop_profile_path(profile)?;
+        let mut st = self.state.lock().unwrap();
+        let target_icons = if let Some(preset) = st.desktop_profiles.get(&profile.to_ascii_lowercase()) {
+            preset.clone()
+        } else if profile_path.is_file() {
+            let text = std::fs::read_to_string(&profile_path)?;
+            parse_desktop_icons_ini(&text)
+        } else {
+            st.desktop_icons.clone()
+        };
+        let ini = serialize_desktop_icons_ini(profile, &target_icons);
         if dry_run {
             return Ok(format!(
                 "[dry-run] would restore {} desktop icons for profile '{profile}' ({} bytes INI)",
-                icons.len(),
+                target_icons.len(),
                 ini.len()
             ));
         }
+        st.desktop_icons = target_icons.clone();
         Ok(format!(
             "restored {} desktop icons for profile '{profile}'",
-            icons.len()
+            target_icons.len()
         ))
+    }
+
+    fn apply_desktop_icons(&self, icons: &[DesktopIconPosition], dry_run: bool) -> Sys2RustResult<String> {
+        if dry_run {
+            return Ok(format!(
+                "[dry-run] would apply {} desktop icon position(s)",
+                icons.len()
+            ));
+        }
+        let mut st = self.state.lock().unwrap();
+        let now = Utc::now();
+        for pos in icons {
+            if let Some(existing) = st
+                .desktop_icons
+                .iter_mut()
+                .find(|i| i.icon_name.eq_ignore_ascii_case(&pos.icon_name))
+            {
+                existing.x = pos.x;
+                existing.y = pos.y;
+                existing.monitor = pos.monitor.clone();
+                existing.saved_at = now;
+            } else {
+                st.desktop_icons.push(DesktopIconItem {
+                    icon_name: pos.icon_name.clone(),
+                    x: pos.x,
+                    y: pos.y,
+                    monitor: pos.monitor.clone(),
+                    profile_name: "Rollback".to_string(),
+                    saved_at: now,
+                });
+            }
+        }
+        Ok(format!("applied {} desktop icon position(s)", icons.len()))
     }
 
     fn clean_privacy(&self, categories: &[String], dry_run: bool) -> Sys2RustResult<String> {

@@ -64,9 +64,12 @@ pub struct SuiteWiring {
 }
 
 pub fn build_suite_wiring(cfg: &Sys2RustConfig) -> SuiteWiring {
+    build_suite_wiring_with_rollback_store(cfg, Arc::new(RollbackStore::in_memory()))
+}
+
+pub fn build_suite_wiring_with_rollback_store(cfg: &Sys2RustConfig, rollback_store: Arc<RollbackStore>) -> SuiteWiring {
     let mut providers = Vec::with_capacity(48);
     let mut actions = Vec::with_capacity(22);
-    let rollback_store = Arc::new(RollbackStore::in_memory());
 
     let proc_backend = default_proc_backend(cfg.clone());
     providers.extend(all_proc_providers(Arc::clone(&proc_backend)));
@@ -116,9 +119,15 @@ pub fn build_suite_wiring(cfg: &Sys2RustConfig) -> SuiteWiring {
 }
 
 pub fn build_synthetic_suite_wiring(pe_bytes: Option<Vec<u8>>) -> SuiteWiring {
+    build_synthetic_suite_wiring_with_rollback_store(pe_bytes, Arc::new(RollbackStore::in_memory()))
+}
+
+pub fn build_synthetic_suite_wiring_with_rollback_store(
+    pe_bytes: Option<Vec<u8>>,
+    rollback_store: Arc<RollbackStore>,
+) -> SuiteWiring {
     let mut providers = Vec::with_capacity(48);
     let mut actions = Vec::with_capacity(22);
-    let rollback_store = Arc::new(RollbackStore::in_memory());
 
     let proc_backend = Arc::new(MockProcBackend::new());
     providers.extend(all_proc_providers(proc_backend.clone()));
@@ -152,9 +161,26 @@ pub fn build_synthetic_suite_wiring(pe_bytes: Option<Vec<u8>>) -> SuiteWiring {
     }
 }
 
+fn open_rollback_store(rollback_dir: Option<&Path>) -> anyhow::Result<Arc<RollbackStore>> {
+    match rollback_dir {
+        Some(dir) => Ok(Arc::new(RollbackStore::with_dir(dir)?)),
+        None => Ok(Arc::new(RollbackStore::in_memory())),
+    }
+}
+
 pub fn build_sys2rust_registry(policy: PolicyMode, cfg: &Sys2RustConfig) -> McpServerRegistry {
     let wiring = build_suite_wiring(cfg);
     registry_from_wiring(policy, wiring)
+}
+
+pub fn build_sys2rust_registry_with_rollback_dir(
+    policy: PolicyMode,
+    cfg: &Sys2RustConfig,
+    rollback_dir: Option<&Path>,
+) -> anyhow::Result<McpServerRegistry> {
+    let store = open_rollback_store(rollback_dir)?;
+    let wiring = build_suite_wiring_with_rollback_store(cfg, store);
+    Ok(registry_from_wiring(policy, wiring))
 }
 
 pub fn registry_from_wiring(policy: PolicyMode, wiring: SuiteWiring) -> McpServerRegistry {
@@ -174,7 +200,15 @@ pub fn print_tools_manifest_json(policy: PolicyMode, cfg: &Sys2RustConfig) -> an
 }
 
 pub fn serve_mcp_stdio(policy: PolicyMode, cfg: &Sys2RustConfig) -> anyhow::Result<()> {
-    let reg = build_sys2rust_registry(policy, cfg);
+    serve_mcp_stdio_with_rollback_dir(policy, cfg, None)
+}
+
+pub fn serve_mcp_stdio_with_rollback_dir(
+    policy: PolicyMode,
+    cfg: &Sys2RustConfig,
+    rollback_dir: Option<&Path>,
+) -> anyhow::Result<()> {
+    let reg = build_sys2rust_registry_with_rollback_dir(policy, cfg, rollback_dir)?;
     reg.serve_stdio()
 }
 
@@ -204,6 +238,10 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(init_resp["result"]["protocolVersion"], json!(MCP_PROTOCOL_VERSION));
+        assert_eq!(
+            init_resp["result"]["capabilities"]["experimental"]["guapRollback"],
+            json!(true)
+        );
 
         // Verify tools/list returns all 48 tables + 22 actions = 70 MCP tools
         let list_resp = reg
@@ -360,5 +398,124 @@ mod tests {
             let mode = std::fs::metadata(&root).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700, "expected 0700 private tempdir, got {mode:o}");
         }
+    }
+
+    #[test]
+    fn guap_rollback_policy_precedence_and_rollback_dir_persistence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Sys2RustConfig {
+            allow_mutating: true,
+            offline_fixture_dir: Some(PathBuf::from(".")),
+            ..Sys2RustConfig::default()
+        };
+        let mut reg =
+            build_sys2rust_registry_with_rollback_dir(PolicyMode::AllowMutating, &cfg, Some(tmp.path())).unwrap();
+
+        let list_resp = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 100,
+                "method": "tools/list"
+            }))
+            .unwrap();
+        assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 70);
+
+        // Execute live mutation (Spooler: Stopped -> Running)
+        let exec_resp = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {
+                    "name": "hw_service_control",
+                    "arguments": {
+                        "service_name": "Spooler",
+                        "action": "start",
+                        "confirm_destructive": true,
+                        "dry_run": false
+                    }
+                }
+            }))
+            .unwrap();
+        assert!(exec_resp.get("error").is_none());
+        let exec_parsed: Value =
+            serde_json::from_str(exec_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let snapshot_val = exec_parsed["rollback_snapshot"].clone();
+        let snapshot_id = snapshot_val["snapshot_id"].as_str().unwrap().to_string();
+
+        // Verify persisted on disk and reloadable via RollbackStore::with_dir
+        let expected_file = tmp.path().join(format!("{snapshot_id}.rollback.json"));
+        assert!(
+            expected_file.is_file(),
+            "expected rollback file at {}",
+            expected_file.display()
+        );
+        let reloaded = RollbackStore::with_dir(tmp.path()).unwrap();
+        assert_eq!(reloaded.len().unwrap(), 1);
+        assert!(reloaded.get(&snapshot_id).unwrap().is_some());
+
+        // Policy precedence on guap/rollback:
+        // 1. ReadOnlyOnly -> -32003 (even on dry_run=true or non-restorable snapshot)
+        reg.set_policy(PolicyMode::ReadOnlyOnly);
+        let ro_err = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "guap/rollback",
+                "params": { "snapshot": snapshot_val.clone(), "dry_run": true }
+            }))
+            .unwrap();
+        assert_eq!(ro_err["error"]["code"], json!(-32003));
+
+        // 2. DryRunOnly -> allows dry_run=true, blocks dry_run=false with -32003
+        reg.set_policy(PolicyMode::DryRunOnly);
+        let dry_ok = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 103,
+                "method": "guap/rollback",
+                "params": { "snapshot": snapshot_val.clone(), "dry_run": true }
+            }))
+            .unwrap();
+        assert!(dry_ok.get("error").is_none());
+        assert_eq!(dry_ok["result"]["structuredContent"]["dry_run"], json!(true));
+        assert_eq!(dry_ok["result"]["structuredContent"]["drift_detected"], json!(true));
+
+        let dry_blocked = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 104,
+                "method": "guap/rollback",
+                "params": { "snapshot": snapshot_val.clone(), "confirm_destructive": true, "dry_run": false }
+            }))
+            .unwrap();
+        assert_eq!(dry_blocked["error"]["code"], json!(-32003));
+
+        // 3. AllowMutating without confirm_destructive=true -> -32003
+        reg.set_policy(PolicyMode::AllowMutating);
+        let unconfirmed = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 105,
+                "method": "guap/rollback",
+                "params": { "snapshot": snapshot_val.clone(), "dry_run": false }
+            }))
+            .unwrap();
+        assert_eq!(unconfirmed["error"]["code"], json!(-32003));
+
+        // 4. AllowMutating + confirm_destructive=true -> 200 OK with structuredContent
+        let rb_ok = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 106,
+                "method": "guap/rollback",
+                "params": { "snapshot": snapshot_val, "confirm_destructive": true, "dry_run": false }
+            }))
+            .unwrap();
+        assert!(rb_ok.get("error").is_none());
+        assert_eq!(rb_ok["result"]["isError"], json!(false));
+        assert_eq!(rb_ok["result"]["structuredContent"]["status"], json!("ok"));
+        assert_eq!(rb_ok["result"]["structuredContent"]["dry_run"], json!(false));
+        assert_eq!(rb_ok["result"]["structuredContent"]["drift_detected"], json!(true));
     }
 }

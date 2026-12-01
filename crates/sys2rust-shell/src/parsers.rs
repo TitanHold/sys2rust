@@ -501,6 +501,65 @@ pub fn resolve_desktop_profile_path(profile: &str) -> Sys2RustResult<PathBuf> {
     Ok(resolved)
 }
 
+pub fn extract_exe_from_cmdline(cmd: &str) -> String {
+    let t = cmd.trim();
+    if let Some(rest) = t.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("").to_string()
+    } else {
+        t.split_whitespace().next().unwrap_or("").to_string()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupHive {
+    Hkcu,
+    Hklm,
+    Hklm32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartupRunLocation {
+    pub hive: StartupHive,
+    pub hive_label: &'static str,
+    pub run_path: &'static str,
+    pub approved_path: &'static str,
+    pub user_label: &'static str,
+}
+
+/// Resolve a `StartupItem.location` string against the three allowlisted Windows `Run` hives.
+pub fn resolve_startup_run_location(location: &str) -> Sys2RustResult<StartupRunLocation> {
+    let trimmed = location.trim();
+    if trimmed.eq_ignore_ascii_case(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run") {
+        Ok(StartupRunLocation {
+            hive: StartupHive::Hkcu,
+            hive_label: "HKCU",
+            run_path: r"Software\Microsoft\Windows\CurrentVersion\Run",
+            approved_path: r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+            user_label: "Current User",
+        })
+    } else if trimmed.eq_ignore_ascii_case(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run") {
+        Ok(StartupRunLocation {
+            hive: StartupHive::Hklm,
+            hive_label: "HKLM",
+            run_path: r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+            approved_path: r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+            user_label: "All Users",
+        })
+    } else if trimmed.eq_ignore_ascii_case(r"HKLM32\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run") {
+        Ok(StartupRunLocation {
+            hive: StartupHive::Hklm32,
+            hive_label: "HKLM32",
+            run_path: r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
+            approved_path: r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32",
+            user_label: "All Users (WOW64)",
+        })
+    } else {
+        Err(Sys2RustError::InvalidArgument(format!(
+            "unsupported startup Run location '{location}'"
+        )))
+    }
+}
+
 #[cfg(test)]
 mod validator_tests {
     use super::*;

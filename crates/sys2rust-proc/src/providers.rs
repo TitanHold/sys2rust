@@ -971,8 +971,9 @@ impl ActionCommand for ProcThreadControlAction {
                 "process_name": t.process_name,
                 "suspended": t.suspended,
                 "state": t.state,
+                "applied_action": action,
             }),
-            None => json!({ "found": false, "tid": tid }),
+            None => json!({ "found": false, "tid": tid, "applied_action": action }),
         };
         let inverse_action = if suspend { "resume" } else { "suspend" };
         let snapshot = RollbackSnapshot::new(
@@ -990,6 +991,97 @@ impl ActionCommand for ProcThreadControlAction {
             "dry_run": dry_run,
             "message": msg,
             "rollback_snapshot": snapshot,
+        }))
+    }
+
+    fn supports_rollback(&self) -> bool {
+        true
+    }
+
+    fn rollback(&self, snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
+        if snapshot.action != self.command_id() {
+            return Err(McpToolError::InvalidParams(format!(
+                "snapshot action '{}' does not match '{}'",
+                snapshot.action,
+                self.command_id()
+            )));
+        }
+        if !snapshot.restorable {
+            return Err(McpToolError::InvalidParams(format!(
+                "snapshot '{}' for '{}' is marked non-restorable",
+                snapshot.snapshot_id,
+                self.command_id()
+            )));
+        }
+        if snapshot.before_state.get("found").and_then(Value::as_bool) != Some(true) {
+            return Err(McpToolError::InvalidParams(
+                "cannot rollback proc_thread_control: target thread was not found before execution".to_string(),
+            ));
+        }
+        let tid = snapshot
+            .before_state
+            .get("tid")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| McpToolError::InvalidParams("snapshot missing valid 'before_state.tid'".to_string()))?;
+        let before_suspended = snapshot
+            .before_state
+            .get("suspended")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| {
+                McpToolError::InvalidParams("snapshot missing boolean 'before_state.suspended'".to_string())
+            })?;
+
+        let current = self
+            .backend
+            .list_threads(None)?
+            .into_iter()
+            .find(|t| t.tid == tid)
+            .ok_or_else(|| McpToolError::NotFound(format!("thread TID {tid} no longer exists")))?;
+
+        let state_differs = current.suspended != before_suspended;
+        // Note: LiveProcBackend::list_threads reports `suspended: false` because CreateToolhelp32Snapshot
+        // does not expose kernel suspend count, so check `applied_action` as well.
+        let mutated_by_action = snapshot
+            .before_state
+            .get("applied_action")
+            .and_then(Value::as_str)
+            .is_some_and(|act| (act == "suspend" && !before_suspended) || (act == "resume" && before_suspended));
+        let should_apply = state_differs || mutated_by_action;
+
+        let target_action = if before_suspended { "suspend" } else { "resume" };
+        let plan = if should_apply {
+            vec![format!(
+                "control_thread(tid={tid}, suspend={before_suspended}) -> {target_action}"
+            )]
+        } else {
+            Vec::new()
+        };
+        let current_state = json!({
+            "tid": current.tid,
+            "pid": current.pid,
+            "process_name": current.process_name,
+            "suspended": current.suspended,
+            "state": current.state,
+        });
+
+        let msg = if !should_apply {
+            format!("thread TID {tid} already matches captured before_state (suspended={before_suspended})")
+        } else {
+            self.backend.control_thread(tid, before_suspended, dry_run)?
+        };
+
+        Ok(json!({
+            "status": "ok",
+            "dry_run": dry_run,
+            "action": self.command_id(),
+            "snapshot_id": snapshot.snapshot_id,
+            "target": snapshot.target,
+            "drift_detected": should_apply,
+            "plan": plan,
+            "message": msg,
+            "before_state": snapshot.before_state,
+            "current_state": current_state,
         }))
     }
 }
@@ -1114,12 +1206,11 @@ impl ActionCommand for ProcDebugAttachAction {
             }),
             None => json!({ "found": false, "pid": pid, "timeout_ms": timeout_ms }),
         };
-        let snapshot = RollbackSnapshot::new(
+        let snapshot = RollbackSnapshot::non_restorable(
             self.command_id(),
             format!("pid:{pid}"),
             before_state,
             "Debugger probe automatically detaches via DebugActiveProcessStop with DebugSetProcessKillOnExit(false)",
-            true,
         );
 
         let evs = self.backend.attach_debugger_probe(pid, timeout_ms, dry_run)?;
@@ -1314,7 +1405,7 @@ mod tests {
                 &json!({ "pid": 4200, "confirm_destructive": true, "dry_run": false }),
             )
             .unwrap();
-        assert_eq!(r2["rollback_snapshot"]["restorable"], json!(true));
+        assert_eq!(r2["rollback_snapshot"]["restorable"], json!(false));
         let r3 = reg
             .dispatch(
                 "proc_close_handle",
@@ -1330,5 +1421,161 @@ mod tests {
             .unwrap();
         assert_eq!(r4["rollback_snapshot"]["before_state"]["found"], json!(true));
         assert_eq!(store.len().unwrap(), 4);
+    }
+
+    #[test]
+    fn proc_thread_control_roundtrip_rollback_and_non_restorable_rejections() {
+        let backend: Arc<dyn ProcBackend> = Arc::new(MockProcBackend::new());
+        let store = Arc::new(RollbackStore::in_memory());
+        let mut reg = McpServerRegistry::new(PolicyMode::AllowMutating);
+        for a in all_proc_actions_with_rollback(Arc::clone(&backend), Arc::clone(&store)) {
+            reg.register_action(a);
+        }
+
+        // Verify supports_rollback() classification: 1 restorable, 3 non-restorable
+        let actions = all_proc_actions(Arc::clone(&backend));
+        assert!(
+            actions
+                .iter()
+                .find(|a| a.command_id() == "proc_thread_control")
+                .unwrap()
+                .supports_rollback()
+        );
+        for irrev in ["proc_terminate", "proc_close_handle", "proc_debug_attach"] {
+            assert!(
+                !actions
+                    .iter()
+                    .find(|a| a.command_id() == irrev)
+                    .unwrap()
+                    .supports_rollback(),
+                "{irrev} must not support rollback"
+            );
+        }
+
+        // 1. Round-trip proc_thread_control: suspend -> guap/rollback(dry_run=true) -> guap/rollback(dry_run=false)
+        let exec_resp = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "proc_thread_control",
+                    "arguments": { "tid": 4208, "action": "suspend", "confirm_destructive": true, "dry_run": false }
+                }
+            }))
+            .unwrap();
+        assert!(exec_resp.get("error").is_none());
+        let exec_parsed: Value =
+            serde_json::from_str(exec_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let snap = exec_parsed["rollback_snapshot"].clone();
+        assert_eq!(snap["restorable"], json!(true));
+        assert_eq!(snap["before_state"]["suspended"], json!(false));
+        assert_eq!(snap["before_state"]["applied_action"], json!("suspend"));
+        assert!(
+            backend
+                .list_threads(None)
+                .unwrap()
+                .into_iter()
+                .find(|t| t.tid == 4208)
+                .unwrap()
+                .suspended
+        );
+
+        // dry_run=true returns plan without resuming thread
+        let rb_dry = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "guap/rollback",
+                "params": { "snapshot": snap.clone(), "dry_run": true }
+            }))
+            .unwrap();
+        assert!(rb_dry.get("error").is_none());
+        assert_eq!(rb_dry["result"]["structuredContent"]["dry_run"], json!(true));
+        assert_eq!(rb_dry["result"]["structuredContent"]["drift_detected"], json!(true));
+        assert!(
+            backend
+                .list_threads(None)
+                .unwrap()
+                .into_iter()
+                .find(|t| t.tid == 4208)
+                .unwrap()
+                .suspended
+        );
+
+        // dry_run=false resumes thread back to suspended=false, state="Running"
+        let rb_live = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "guap/rollback",
+                "params": { "snapshot": snap, "confirm_destructive": true, "dry_run": false }
+            }))
+            .unwrap();
+        assert!(rb_live.get("error").is_none());
+        assert_eq!(rb_live["result"]["structuredContent"]["dry_run"], json!(false));
+        let restored = backend
+            .list_threads(None)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.tid == 4208)
+            .unwrap();
+        assert!(!restored.suspended);
+        assert_eq!(restored.state, "Running");
+
+        // 2. Reject found=false snapshot directly via ActionCommand::rollback
+        let thread_action = actions
+            .iter()
+            .find(|a| a.command_id() == "proc_thread_control")
+            .unwrap();
+        let not_found_snap = RollbackSnapshot::new(
+            "proc_thread_control",
+            "tid:999999",
+            json!({ "found": false, "tid": 999999 }),
+            "n/a",
+            true,
+        );
+        let err_nf = thread_action.rollback(&not_found_snap, false).unwrap_err();
+        assert!(matches!(err_nf, McpToolError::InvalidParams(_)));
+
+        // 3. Reject all 3 non-restorable proc actions via guap/rollback -> -32602
+        for (id, name, args) in [
+            (
+                10,
+                "proc_debug_attach",
+                json!({ "pid": 4200, "confirm_destructive": true, "dry_run": false }),
+            ),
+            (
+                11,
+                "proc_close_handle",
+                json!({ "pid": 4200, "handle": 0x1A4, "confirm_destructive": true, "dry_run": false }),
+            ),
+            (
+                12,
+                "proc_terminate",
+                json!({ "pid": 4200, "confirm_destructive": true, "dry_run": false }),
+            ),
+        ] {
+            let res = reg
+                .handle_jsonrpc_request(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": args }
+                }))
+                .unwrap();
+            let nr_parsed: Value = serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+            let nr_snap = nr_parsed["rollback_snapshot"].clone();
+            assert_eq!(nr_snap["restorable"], json!(false));
+            let rb_err = reg
+                .handle_jsonrpc_request(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id + 100,
+                    "method": "guap/rollback",
+                    "params": { "snapshot": nr_snap, "confirm_destructive": true, "dry_run": false }
+                }))
+                .unwrap();
+            assert_eq!(rb_err["error"]["code"], json!(-32602), "expected -32602 for {name}");
+        }
     }
 }

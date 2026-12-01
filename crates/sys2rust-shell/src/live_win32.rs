@@ -32,14 +32,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR};
 
 use crate::backend::{
-    AppCompatItem, AppxPkgItem, ComRegItem, DesktopIconItem, EnvVarItem, ExplorerExtItem, FileTypeItem,
-    LegacyUninstallItem, MsiPackageItem, MuiVerItem, OpenWithItem, PrivacyAuditItem, ShellBackend, ShellExtItem,
-    ShellMenuItem, ShellNewItem, StartupItem, TrayIconItem, UninstallItem, UrlProtoItem,
+    AppCompatItem, AppxPkgItem, ComRegItem, DesktopIconItem, DesktopIconPosition, EnvVarItem, ExplorerExtItem,
+    FileTypeItem, LegacyUninstallItem, MsiPackageItem, MuiVerItem, OpenWithItem, PrivacyAuditItem, ShellBackend,
+    ShellExtItem, ShellMenuItem, ShellNewItem, StartupItem, TrayIconItem, UninstallItem, UrlProtoItem,
 };
 use crate::parsers::{
-    decode_startup_approved, encode_startup_approved, parse_desktop_icons_ini, parse_tray_notify_stream,
-    resolve_desktop_profile_path, validate_clsid_braced, validate_file_extension, validate_menu_key_targets,
-    validate_openwith_app, validate_privacy_categories, validate_prog_id, validate_url_protocol,
+    StartupHive, decode_startup_approved, encode_startup_approved, extract_exe_from_cmdline, parse_desktop_icons_ini,
+    parse_tray_notify_stream, resolve_desktop_profile_path, resolve_startup_run_location, validate_clsid_braced,
+    validate_file_extension, validate_menu_key_targets, validate_openwith_app, validate_privacy_categories,
+    validate_prog_id, validate_registry_segment, validate_url_protocol,
 };
 
 pub struct LiveWin32ShellBackend {
@@ -104,15 +105,6 @@ fn query_file_ver(path: &str) -> (String, String, String, String, String, String
             fetch("OriginalFilename"),
             fetch("InternalName"),
         )
-    }
-}
-
-fn extract_exe_from_cmdline(cmd: &str) -> String {
-    let t = cmd.trim();
-    if let Some(rest) = t.strip_prefix('"') {
-        rest.split('"').next().unwrap_or("").to_string()
-    } else {
-        t.split_whitespace().next().unwrap_or("").to_string()
     }
 }
 
@@ -1025,6 +1017,58 @@ impl ShellBackend for LiveWin32ShellBackend {
         Err(Sys2RustError::NotFound(format!("startup entry '{entry_name}'")))
     }
 
+    fn restore_startup_run(
+        &self,
+        entry_name: &str,
+        location: &str,
+        command_line: &str,
+        disabled: bool,
+        dry_run: bool,
+    ) -> Sys2RustResult<String> {
+        let entry_name = validate_registry_segment(entry_name, "startup entry name")?;
+        let loc = resolve_startup_run_location(location)?;
+        if dry_run {
+            return Ok(format!(
+                "[dry-run] would recreate {} Run value '{entry_name}' = '{command_line}' (disabled={disabled})",
+                loc.hive_label
+            ));
+        }
+        let hive = match loc.hive {
+            StartupHive::Hkcu => HKEY_CURRENT_USER,
+            StartupHive::Hklm | StartupHive::Hklm32 => HKEY_LOCAL_MACHINE,
+        };
+        let root = RegKey::predef(hive);
+        let (run_key, _) = root
+            .create_subkey_with_flags(loc.run_path, KEY_READ | KEY_WRITE)
+            .map_err(|e| map_reg_err("RegCreateKey(Run)", e))?;
+        run_key
+            .set_value(entry_name, &command_line)
+            .map_err(|e| map_reg_err("RegSetValue(Run)", e))?;
+
+        if disabled {
+            let (app_key, _) = root
+                .create_subkey_with_flags(loc.approved_path, KEY_READ | KEY_WRITE)
+                .map_err(|e| map_reg_err("RegCreateKey(StartupApproved)", e))?;
+            let blob = encode_startup_approved(true, Some(Utc::now()));
+            app_key
+                .set_raw_value(
+                    entry_name,
+                    &winreg::RegValue {
+                        vtype: winreg::enums::REG_BINARY,
+                        bytes: blob.to_vec().into(),
+                    },
+                )
+                .map_err(|e| map_reg_err("RegSetValue(StartupApproved)", e))?;
+        } else if let Ok(app_key) = root.open_subkey_with_flags(loc.approved_path, KEY_READ | KEY_WRITE) {
+            let _ = app_key.delete_value(entry_name);
+        }
+
+        Ok(format!(
+            "recreated {} Run value '{entry_name}' (disabled={disabled})",
+            loc.hive_label
+        ))
+    }
+
     fn run_uninstall(&self, display_name: &str, quiet: bool, dry_run: bool) -> Sys2RustResult<String> {
         let items = self.list_uninstall()?;
         let Some(target) = items
@@ -1283,16 +1327,20 @@ impl ShellBackend for LiveWin32ShellBackend {
     }
 
     fn set_appcompat(&self, exe_path: &str, layers: &str, scope: &str, dry_run: bool) -> Sys2RustResult<String> {
+        let hive = if scope.eq_ignore_ascii_case("HKLM") {
+            HKEY_LOCAL_MACHINE
+        } else if scope.eq_ignore_ascii_case("HKCU") {
+            HKEY_CURRENT_USER
+        } else {
+            return Err(Sys2RustError::InvalidArgument(format!(
+                "unknown AppCompat scope '{scope}'; expected HKCU or HKLM"
+            )));
+        };
         if dry_run {
             return Ok(format!(
                 "[dry-run] would set AppCompat '{layers}' on '{exe_path}' ({scope})"
             ));
         }
-        let hive = if scope.eq_ignore_ascii_case("HKLM") {
-            HKEY_LOCAL_MACHINE
-        } else {
-            HKEY_CURRENT_USER
-        };
         let root = RegKey::predef(hive);
         let (key, _) = root
             .create_subkey_with_flags(
@@ -1305,10 +1353,36 @@ impl ShellBackend for LiveWin32ShellBackend {
         Ok(format!("set AppCompat '{layers}' on '{exe_path}' ({scope})"))
     }
 
-    fn set_env_var(&self, scope: &str, name: &str, value: &str, dry_run: bool) -> Sys2RustResult<String> {
+    fn delete_appcompat(&self, exe_path: &str, scope: &str, dry_run: bool) -> Sys2RustResult<String> {
+        let hive = if scope.eq_ignore_ascii_case("HKLM") {
+            HKEY_LOCAL_MACHINE
+        } else if scope.eq_ignore_ascii_case("HKCU") {
+            HKEY_CURRENT_USER
+        } else {
+            return Err(Sys2RustError::InvalidArgument(format!(
+                "unknown AppCompat scope '{scope}'; expected HKCU or HKLM"
+            )));
+        };
         if dry_run {
-            return Ok(format!("[dry-run] would set {scope} env var {name}={value}"));
+            return Ok(format!("[dry-run] would delete AppCompat '{exe_path}' ({scope})"));
         }
+        let root = RegKey::predef(hive);
+        match root.open_subkey_with_flags(
+            r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers",
+            KEY_READ | KEY_WRITE,
+        ) {
+            Ok(key) => match key.delete_value(exe_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(map_reg_err("RegDeleteValue(AppCompatFlags)", e)),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(map_reg_err("RegOpenKey(AppCompatFlags)", e)),
+        }
+        Ok(format!("deleted AppCompat '{exe_path}' ({scope})"))
+    }
+
+    fn set_env_var(&self, scope: &str, name: &str, value: &str, dry_run: bool) -> Sys2RustResult<String> {
         let (hive, path) = if scope.eq_ignore_ascii_case("User") {
             (HKEY_CURRENT_USER, "Environment")
         } else if scope.eq_ignore_ascii_case("System") {
@@ -1321,12 +1395,44 @@ impl ShellBackend for LiveWin32ShellBackend {
                 "unknown env scope '{scope}'; expected User or System"
             )));
         };
+        if dry_run {
+            return Ok(format!("[dry-run] would set {scope} env var {name}={value}"));
+        }
         let key = RegKey::predef(hive)
             .open_subkey_with_flags(path, KEY_READ | KEY_WRITE)
             .map_err(|e| map_reg_err("RegOpenKey(Environment)", e))?;
         key.set_value(name, &value)
             .map_err(|e| map_reg_err("RegSetValue(Environment)", e))?;
         Ok(format!("set {scope} env var '{name}'"))
+    }
+
+    fn delete_env_var(&self, scope: &str, name: &str, dry_run: bool) -> Sys2RustResult<String> {
+        let name = validate_registry_segment(name, "environment variable name")?;
+        let (hive, path) = if scope.eq_ignore_ascii_case("User") {
+            (HKEY_CURRENT_USER, "Environment")
+        } else if scope.eq_ignore_ascii_case("System") {
+            (
+                HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            )
+        } else {
+            return Err(Sys2RustError::InvalidArgument(format!(
+                "unknown env scope '{scope}'; expected User or System"
+            )));
+        };
+        if dry_run {
+            return Ok(format!("[dry-run] would delete {scope} env var '{name}'"));
+        }
+        match RegKey::predef(hive).open_subkey_with_flags(path, KEY_READ | KEY_WRITE) {
+            Ok(key) => match key.delete_value(name) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(map_reg_err("RegDeleteValue(Environment)", e)),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(map_reg_err("RegOpenKey(Environment)", e)),
+        }
+        Ok(format!("deleted {scope} env var '{name}'"))
     }
 
     fn restore_desktop_icons(&self, profile: &str, dry_run: bool) -> Sys2RustResult<String> {
@@ -1387,6 +1493,47 @@ impl ShellBackend for LiveWin32ShellBackend {
             profile,
             profile_path.display()
         ))
+    }
+
+    fn apply_desktop_icons(&self, icons: &[DesktopIconPosition], dry_run: bool) -> Sys2RustResult<String> {
+        if dry_run {
+            return Ok(format!(
+                "[dry-run] would apply {} desktop icon position(s) via LVM_SETITEMPOSITION (MAKELPARAM)",
+                icons.len()
+            ));
+        }
+        if icons.is_empty() {
+            return Ok("no desktop icon positions to apply".to_string());
+        }
+        let Some(listview) = find_desktop_listview() else {
+            return Err(Sys2RustError::SourceUnavailable {
+                source_name: "Desktop SysListView32",
+                detail: "Could not locate desktop SysListView32 under Progman or WorkerW".to_string(),
+            });
+        };
+
+        // Zero cross-process memory write — LVM_SETITEMPOSITION packs (x, y) directly into LPARAM!
+        let mut applied = 0usize;
+        unsafe {
+            let item_count = SendMessageW(listview, LVM_GETITEMCOUNT, Some(WPARAM(0)), Some(LPARAM(0)))
+                .0
+                .max(0) as usize;
+            let limit = if item_count > 0 {
+                icons.len().min(item_count)
+            } else {
+                icons.len()
+            };
+            for (idx, icon) in icons.iter().take(limit).enumerate() {
+                let x = (icon.x as i16) as u16 as isize;
+                let y = (icon.y as i16) as u16 as isize;
+                let lparam = (y << 16) | (x & 0xFFFF);
+                let res = SendMessageW(listview, LVM_SETITEMPOSITION, Some(WPARAM(idx)), Some(LPARAM(lparam)));
+                if res.0 != 0 {
+                    applied += 1;
+                }
+            }
+        }
+        Ok(format!("applied {applied} of {} desktop icon position(s)", icons.len()))
     }
 
     fn clean_privacy(&self, categories: &[String], dry_run: bool) -> Sys2RustResult<String> {

@@ -13,9 +13,9 @@ use std::sync::Arc;
 use sys2rust_core::Sys2RustConfig;
 
 pub use backend::{
-    AppCompatItem, AppxPkgItem, ComRegItem, DesktopIconItem, EnvVarItem, ExplorerExtItem, FileTypeItem,
-    LegacyUninstallItem, MsiPackageItem, MuiVerItem, OpenWithItem, PrivacyAuditItem, ShellBackend, ShellExtItem,
-    ShellMenuItem, ShellNewItem, StartupItem, TrayIconItem, UninstallItem, UrlProtoItem,
+    AppCompatItem, AppxPkgItem, ComRegItem, DesktopIconItem, DesktopIconPosition, EnvVarItem, ExplorerExtItem,
+    FileTypeItem, LegacyUninstallItem, MsiPackageItem, MuiVerItem, OpenWithItem, PrivacyAuditItem, ShellBackend,
+    ShellExtItem, ShellMenuItem, ShellNewItem, StartupItem, TrayIconItem, UninstallItem, UrlProtoItem,
 };
 pub use mock::SyntheticShellBackend;
 pub use providers::{all_shell_actions, all_shell_actions_with_rollback, all_shell_providers};
