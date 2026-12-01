@@ -20,356 +20,979 @@
     "Native Win32 (WinSafe) & Iced 0.14 dual GUIs, 7-format guap-export + SHA-256/512 Merkle custody, and policy-gated MCP stdio server"
   ],
   "mcp_tools_count": 70,
+  "target_mode": "dual",
+  "supported_os": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "requires_elevation_live": true,
+  "offline_args": [
+    "--offline"
+  ],
+  "unavailable_reason_offline": null,
   "tools": [
     {
       "id": "hw_battery",
       "readOnly": true,
-      "summary": "Inspect smart battery capacities, wear level, voltage, and charge rate via IOCTL_BATTERY"
+      "summary": "Inspect smart battery capacities, wear level, voltage, and charge rate via IOCTL_BATTERY",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Queries live SMBIOS/ACPI battery telemetry via IOCTL_BATTERY."
     },
     {
       "id": "hw_codecs",
       "readOnly": true,
-      "summary": "Inspect installed MFT, Drivers32, and SYSTEM.INI audio/video codecs"
+      "summary": "Inspect installed MFT, Drivers32, and SYSTEM.INI audio/video codecs",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Enumerates live Windows MFT, Drivers32, and SYSTEM.INI media codecs."
     },
     {
       "id": "hw_devices",
       "readOnly": true,
-      "summary": "Inspect PnP devices, status, problem codes, hardware IDs, and drivers"
+      "summary": "Inspect PnP devices, status, problem codes, hardware IDs, and drivers",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Requires live PnP / Sysfs hardware tree enumeration."
     },
     {
       "id": "hw_drivers",
       "readOnly": true,
-      "summary": "Inspect loaded kernel-mode device drivers and base addresses"
+      "summary": "Inspect loaded kernel-mode device drivers and base addresses",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": true,
+      "unavailable_reason_offline": "Queries loaded live kernel-mode device drivers via EnumDeviceDrivers."
     },
     {
       "id": "hw_firmware",
       "readOnly": true,
-      "summary": "Inspect and decode SMBIOS and ACPI firmware tables with checksum validation"
+      "summary": "Inspect and decode SMBIOS and ACPI firmware tables with checksum validation",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": true,
+      "unavailable_reason_offline": "Reads live SMBIOS/ACPI firmware tables via GetSystemFirmwareTable."
     },
     {
       "id": "hw_services",
       "readOnly": true,
-      "summary": "Inspect Windows services, status, startup type, binary path, and account"
+      "summary": "Inspect Windows services, status, startup type, binary path, and account",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows",
+        "linux"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Queries live Windows SCM / systemd service database."
     },
     {
       "id": "hw_special_folders",
       "readOnly": true,
-      "summary": "Resolve Windows Known Folders (FOLDERID_*) and CSIDL paths"
+      "summary": "Resolve Windows Known Folders (FOLDERID_*) and CSIDL paths",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Resolves live Windows Known Folders (FOLDERID_*/CSIDL)."
     },
     {
       "id": "hw_tasks",
       "readOnly": true,
-      "summary": "Inspect Windows Scheduled Tasks via TaskScheduler COM and Task XML parser"
+      "summary": "Inspect Windows Scheduled Tasks via TaskScheduler COM and Task XML parser",
+      "target_mode": "dual",
+      "is_mutating": false,
+      "offline_args": [
+        "--offline-xml"
+      ],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": null
     },
     {
       "id": "hw_timezones",
       "readOnly": true,
-      "summary": "Inspect Windows time zones, REG_TZI_FORMAT biases, and DST rules"
+      "summary": "Inspect Windows time zones, REG_TZI_FORMAT biases, and DST rules",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Reads live Windows time zone registry and dynamic DST rules."
     },
     {
       "id": "hw_wmi",
       "readOnly": true,
-      "summary": "Execute WQL queries against WMI namespaces with SAFEARRAY & DMTF handling"
+      "summary": "Execute WQL queries against WMI namespaces with SAFEARRAY & DMTF handling",
+      "target_mode": "dual",
+      "is_mutating": false,
+      "offline_args": [
+        "--offline-json"
+      ],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": null
     },
     {
       "id": "pe_dotnet",
       "readOnly": true,
-      "summary": "Inspect ECMA-335 .NET assembly metadata and ManifestResource streams"
+      "summary": "Inspect ECMA-335 .NET assembly metadata and ManifestResource streams",
+      "target_mode": "dual",
+      "is_mutating": false,
+      "offline_args": [
+        "--file"
+      ],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": null
     },
     {
       "id": "pe_exports",
       "readOnly": true,
-      "summary": "Inspect named, ordinal-only, and forwarded DLL exports in pure Rust"
+      "summary": "Inspect named, ordinal-only, and forwarded DLL exports in pure Rust",
+      "target_mode": "dual",
+      "is_mutating": false,
+      "offline_args": [
+        "--file"
+      ],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": null
     },
     {
       "id": "pe_gac",
       "readOnly": true,
-      "summary": "Enumerate .NET Global Assembly Cache (GAC) assemblies and versions"
+      "summary": "Enumerate .NET Global Assembly Cache (GAC) assemblies and versions",
+      "target_mode": "dual",
+      "is_mutating": false,
+      "offline_args": [
+        "--root"
+      ],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": null
     },
     {
       "id": "pe_icons",
       "readOnly": true,
-      "summary": "Inspect and reassemble RT_GROUP_ICON / RT_GROUP_CURSOR payloads"
+      "summary": "Inspect and reassemble RT_GROUP_ICON / RT_GROUP_CURSOR payloads",
+      "target_mode": "dual",
+      "is_mutating": false,
+      "offline_args": [
+        "--file"
+      ],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": null
     },
     {
       "id": "pe_info",
       "readOnly": true,
-      "summary": "Inspect PE32/PE32+ headers, version strings, Authenticode signature presence, and compiler hints"
+      "summary": "Inspect PE32/PE32+ headers, version strings, Authenticode signature presence, and compiler hints",
+      "target_mode": "dual",
+      "is_mutating": false,
+      "offline_args": [
+        "--file"
+      ],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": null
     },
     {
       "id": "pe_resources",
       "readOnly": true,
-      "summary": "Inspect embedded .rsrc Win32 resources with MIME detection and SHA-256"
+      "summary": "Inspect embedded .rsrc Win32 resources with MIME detection and SHA-256",
+      "target_mode": "dual",
+      "is_mutating": false,
+      "offline_args": [
+        "--file"
+      ],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": null
     },
     {
       "id": "proc_activity",
       "readOnly": true,
-      "summary": "Aggregate per-file I/O activity via passive ETW Microsoft-Windows-Kernel-File"
+      "summary": "Aggregate per-file I/O activity via passive ETW Microsoft-Windows-Kernel-File",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": true,
+      "unavailable_reason_offline": "Requires live ETW Microsoft-Windows-Kernel-File session."
     },
     {
       "id": "proc_debug",
       "readOnly": true,
-      "summary": "Capture passive debug/module events without DLL injection"
+      "summary": "Capture passive debug/module events without DLL injection",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": true,
+      "unavailable_reason_offline": "Captures live Win32 process debug events."
     },
     {
       "id": "proc_dlls",
       "readOnly": true,
-      "summary": "Inspect loaded DLL modules across processes with version metadata"
+      "summary": "Inspect loaded DLL modules across processes with version metadata",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Requires active process loaded-module inspection."
     },
     {
       "id": "proc_env",
       "readOnly": true,
-      "summary": "Inspect process PEB RTL_USER_PROCESS_PARAMETERS current directory and environment variables"
+      "summary": "Inspect process PEB RTL_USER_PROCESS_PARAMETERS current directory and environment variables",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": true,
+      "unavailable_reason_offline": "Reads live process PEB environment blocks via ReadProcessMemory."
     },
     {
       "id": "proc_etw_life",
       "readOnly": true,
-      "summary": "Monitor process start/stop and image loads via passive ETW Microsoft-Windows-Kernel-Process"
+      "summary": "Monitor process start/stop and image loads via passive ETW Microsoft-Windows-Kernel-Process",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": true,
+      "unavailable_reason_offline": "Requires live ETW Microsoft-Windows-Kernel-Process tracing."
     },
     {
       "id": "proc_gdi",
       "readOnly": true,
-      "summary": "Inspect per-process GDI and USER object handle counters"
+      "summary": "Inspect per-process GDI and USER object handle counters",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Queries live per-process Win32 GDI/USER handle counters."
     },
     {
       "id": "proc_handles",
       "readOnly": true,
-      "summary": "Inspect open kernel handles per process with synchronous pipe deadlock guard"
+      "summary": "Inspect open kernel handles per process with synchronous pipe deadlock guard",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows",
+        "linux"
+      ],
+      "requires_elevation_live": true,
+      "unavailable_reason_offline": "Requires live kernel handle table inspection."
     },
     {
       "id": "proc_hang",
       "readOnly": true,
-      "summary": "Diagnose hung windows using Wait Chain Traversal (WCT) and StackWalk64"
+      "summary": "Diagnose hung windows using Wait Chain Traversal (WCT) and StackWalk64",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Runs live Wait Chain Traversal (WCT) against active desktop threads."
     },
     {
       "id": "proc_heap",
       "readOnly": true,
-      "summary": "Inspect process heap blocks and ASCII/hex previews via ToolHelp + ReadProcessMemory"
+      "summary": "Inspect process heap blocks and ASCII/hex previews via ToolHelp + ReadProcessMemory",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": true,
+      "unavailable_reason_offline": "Walks live target process heap blocks via ToolHelp/ReadProcessMemory."
     },
     {
       "id": "proc_list",
       "readOnly": true,
-      "summary": "Enumerate running Windows processes, command lines, memory counters, CPU time, and integrity levels"
+      "summary": "Enumerate running Windows processes, command lines, memory counters, CPU time, and integrity levels",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Requires access to live OS process table / procfs."
     },
     {
       "id": "proc_mem",
       "readOnly": true,
-      "summary": "Inspect virtual address space regions via VirtualQueryEx and GetMappedFileNameW"
+      "summary": "Inspect virtual address space regions via VirtualQueryEx and GetMappedFileNameW",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": true,
+      "unavailable_reason_offline": "Inspects live virtual memory regions via VirtualQueryEx."
     },
     {
       "id": "proc_open_files",
       "readOnly": true,
-      "summary": "Inspect open file handles across processes with FILE_TYPE_PIPE timeout guard"
+      "summary": "Inspect open file handles across processes with FILE_TYPE_PIPE timeout guard",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": true,
+      "unavailable_reason_offline": "Enumerates live open kernel file handles across running processes."
     },
     {
       "id": "proc_threads",
       "readOnly": true,
-      "summary": "Inspect running Windows threads, start addresses, priorities, states, and wait reasons"
+      "summary": "Inspect running Windows threads, start addresses, priorities, states, and wait reasons",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Enumerates live OS thread scheduler state."
     },
     {
       "id": "shell_appcompat",
       "readOnly": true,
-      "summary": "Inspect AppCompatFlags\\Layers compatibility shims per executable"
+      "summary": "Inspect AppCompatFlags\\Layers compatibility shims per executable",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Queries live Windows Registry, Shell, or COM/WinRT host state for shell_appcompat."
     },
     {
       "id": "shell_appx",
       "readOnly": true,
-      "summary": "Inspect UWP/MSIX Appx packages via WinRT PackageManager & AppxManifest.xml"
+      "summary": "Inspect UWP/MSIX Appx packages via WinRT PackageManager & AppxManifest.xml",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Queries live Windows Registry, Shell, or COM/WinRT host state for shell_appx."
     },
     {
       "id": "shell_com",
       "readOnly": true,
-      "summary": "Inspect registered COM/OLE DLLs and missing orphan registrations"
+      "summary": "Inspect registered COM/OLE DLLs and missing orphan registrations",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Queries live Windows Registry, Shell, or COM/WinRT host state for shell_com."
     },
     {
       "id": "shell_desktop_icons",
       "readOnly": true,
-      "summary": "Inspect desktop SysListView32 icon coordinates via VirtualAllocEx+ReadProcessMemory & icon profile INI"
+      "summary": "Inspect desktop SysListView32 icon coordinates via VirtualAllocEx+ReadProcessMemory & icon profile INI",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Queries live Windows Registry, Shell, or COM/WinRT host state for shell_desktop_icons."
     },
     {
       "id": "shell_env_vars",
       "readOnly": true,
-      "summary": "Inspect User and System environment variables with expanded values"
+      "summary": "Inspect User and System environment variables with expanded values",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Queries live Windows Registry, Shell, or COM/WinRT host state for shell_env_vars."
     },
     {
       "id": "shell_ext_view",
       "readOnly": true,
-      "summary": "Inspect per-extension ShellEx handlers such as Thumbnail and Preview providers"
+      "summary": "Inspect per-extension ShellEx handlers such as Thumbnail and Preview providers",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Queries live Windows Registry, Shell, or COM/WinRT host state for shell_ext_view."
     },
     {
       "id": "shell_filetypes",
       "readOnly": true,
-      "summary": "Inspect registered file extensions, ProgIDs, MIME types, icons, and open commands"
+      "summary": "Inspect registered file extensions, ProgIDs, MIME types, icons, and open commands",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Queries live Windows Registry, Shell, or COM/WinRT host state for shell_filetypes."
     },
     {
       "id": "shell_legacy_uninst",
       "readOnly": true,
-      "summary": "Compact installed software uninstaller inventory"
+      "summary": "Compact installed software uninstaller inventory",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Queries live Windows Registry, Shell, or COM/WinRT host state for shell_legacy_uninst."
     },
     {
       "id": "shell_menu",
       "readOnly": true,
-      "summary": "Inspect static Explorer context menu verbs under HKCR"
+      "summary": "Inspect static Explorer context menu verbs under HKCR",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Queries live Windows Registry, Shell, or COM/WinRT host state for shell_menu."
     },
     {
       "id": "shell_menu_new",
       "readOnly": true,
-      "summary": "Inspect Explorer 'New' submenu ShellNew templates"
+      "summary": "Inspect Explorer 'New' submenu ShellNew templates",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Queries live Windows Registry, Shell, or COM/WinRT host state for shell_menu_new."
     },
     {
       "id": "shell_msi",
       "readOnly": true,
-      "summary": "Inspect MSI products via MsiEnumProductsExW / MsiGetProductInfoExW"
+      "summary": "Inspect MSI products via MsiEnumProductsExW / MsiGetProductInfoExW",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Queries live Windows Registry, Shell, or COM/WinRT host state for shell_msi."
     },
     {
       "id": "shell_mui_ver",
       "readOnly": true,
-      "summary": "Inspect Shell MuiCache entries enriched with executable VS_VERSION_INFO metadata"
+      "summary": "Inspect Shell MuiCache entries enriched with executable VS_VERSION_INFO metadata",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Queries live Windows Registry, Shell, or COM/WinRT host state for shell_mui_ver."
     },
     {
       "id": "shell_openwith",
       "readOnly": true,
-      "summary": "Inspect applications registered in the Explorer 'Open With' dialog"
+      "summary": "Inspect applications registered in the Explorer 'Open With' dialog",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Queries live Windows Registry, Shell, or COM/WinRT host state for shell_openwith."
     },
     {
       "id": "shell_privacy_audit",
       "readOnly": true,
-      "summary": "Read-only audit of RunMRU, TypedPaths, WordWheelQuery, Recent, and Temp artifacts"
+      "summary": "Read-only audit of RunMRU, TypedPaths, WordWheelQuery, Recent, and Temp artifacts",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Queries live Windows Registry, Shell, or COM/WinRT host state for shell_privacy_audit."
     },
     {
       "id": "shell_shellex",
       "readOnly": true,
-      "summary": "Inspect registered Explorer Shell Extensions and Approved/Blocked status"
+      "summary": "Inspect registered Explorer Shell Extensions and Approved/Blocked status",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Queries live Windows Registry, Shell, or COM/WinRT host state for shell_shellex."
     },
     {
       "id": "shell_startup",
       "readOnly": true,
-      "summary": "Inspect Run keys, StartupApproved binary states, and Startup folders"
+      "summary": "Inspect Run keys, StartupApproved binary states, and Startup folders",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Queries live Windows Registry, Shell, or COM/WinRT host state for shell_startup."
     },
     {
       "id": "shell_taskmgr_ext",
       "readOnly": true,
-      "summary": "Inspect TrayNotify ROT13 IconStreams/PastIconsStream and Win11 NotifyIconSettings"
+      "summary": "Inspect TrayNotify ROT13 IconStreams/PastIconsStream and Win11 NotifyIconSettings",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Queries live Windows Registry, Shell, or COM/WinRT host state for shell_taskmgr_ext."
     },
     {
       "id": "shell_uninstall",
       "readOnly": true,
-      "summary": "Inspect installed programs across HKLM/WOW6432Node/HKCU Uninstall keys"
+      "summary": "Inspect installed programs across HKLM/WOW6432Node/HKCU Uninstall keys",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Queries live Windows Registry, Shell, or COM/WinRT host state for shell_uninstall."
     },
     {
       "id": "shell_url_proto",
       "readOnly": true,
-      "summary": "Inspect custom Windows URI/URL protocol handlers"
+      "summary": "Inspect custom Windows URI/URL protocol handlers",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Queries live Windows Registry, Shell, or COM/WinRT host state for shell_url_proto."
     },
     {
       "id": "hw_codec_control",
       "readOnly": false,
-      "summary": "Enable or disable an installed multimedia codec"
+      "summary": "Enable or disable an installed multimedia codec",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": true,
+      "unavailable_reason_offline": "Registers or unregisters live Windows multimedia codecs."
     },
     {
       "id": "hw_device_control",
       "readOnly": false,
-      "summary": "Enable or disable a PnP device via SetupDiSetClassInstallParamsW(DIF_PROPERTYCHANGE)"
+      "summary": "Enable or disable a PnP device via SetupDiSetClassInstallParamsW(DIF_PROPERTYCHANGE)",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows",
+        "linux"
+      ],
+      "requires_elevation_live": true,
+      "unavailable_reason_offline": "Enables, disables, or modifies state of live PnP hardware devices."
     },
     {
       "id": "hw_service_control",
       "readOnly": false,
-      "summary": "Start, stop, pause, resume, or configure startup type of a Windows service"
+      "summary": "Start, stop, pause, resume, or configure startup type of a Windows service",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows",
+        "linux"
+      ],
+      "requires_elevation_live": true,
+      "unavailable_reason_offline": "Starts, stops, pauses, or reconfigures live system services."
     },
     {
       "id": "hw_task_control",
       "readOnly": false,
-      "summary": "Enable, disable, or run a Windows Scheduled Task"
+      "summary": "Enable, disable, or run a Windows Scheduled Task",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": true,
+      "unavailable_reason_offline": "Enables, disables, or runs live scheduled tasks."
     },
     {
       "id": "proc_close_handle",
       "readOnly": false,
-      "summary": "Close a handle in a target process via DuplicateHandle(DUPLICATE_CLOSE_SOURCE)"
+      "summary": "Close a handle in a target process via DuplicateHandle(DUPLICATE_CLOSE_SOURCE)",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": true,
+      "unavailable_reason_offline": "Force-closes open kernel handle references in a running process."
     },
     {
       "id": "proc_debug_attach",
       "readOnly": false,
-      "summary": "Attach standard Win32 DebugActiveProcess probe briefly and detach cleanly"
+      "summary": "Attach standard Win32 DebugActiveProcess probe briefly and detach cleanly",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": true,
+      "unavailable_reason_offline": "Attaches live Win32 DebugActiveProcess / ptrace to a running PID."
     },
     {
       "id": "proc_terminate",
       "readOnly": false,
-      "summary": "Terminate a running Windows process by PID (requires AllowMutating + confirm_destructive=true)"
+      "summary": "Terminate a running Windows process by PID (requires AllowMutating + confirm_destructive=true)",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": true,
+      "unavailable_reason_offline": "Sends TerminateProcess / SIGKILL to running host processes."
     },
     {
       "id": "proc_thread_control",
       "readOnly": false,
-      "summary": "Suspend or resume a thread by TID via standard Win32 SuspendThread/ResumeThread"
+      "summary": "Suspend or resume a thread by TID via standard Win32 SuspendThread/ResumeThread",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": true,
+      "unavailable_reason_offline": "Suspends or resumes active threads in running host processes."
     },
     {
       "id": "shell_appcompat_set",
       "readOnly": false,
-      "summary": "Set AppCompatFlags compatibility layers for an executable"
+      "summary": "Set AppCompatFlags compatibility layers for an executable",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": true,
+      "unavailable_reason_offline": "Writes AppCompatFlags compatibility layers into live Windows Registry."
     },
     {
       "id": "shell_com_clean_orphan",
       "readOnly": false,
-      "summary": "Remove an orphaned COM DLL registration whose target DLL no longer exists on disk"
+      "summary": "Remove an orphaned COM DLL registration whose target DLL no longer exists on disk",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": true,
+      "unavailable_reason_offline": "Deletes orphaned COM CLSID entries from live Windows Registry."
     },
     {
       "id": "shell_desktop_icons_restore",
       "readOnly": false,
-      "summary": "Restore saved desktop icon coordinates via LVM_SETITEMPOSITION (MAKELPARAM)"
+      "summary": "Restore saved desktop icon coordinates via LVM_SETITEMPOSITION (MAKELPARAM)",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Moves live Explorer SysListView32 desktop icon positions."
     },
     {
       "id": "shell_env_vars_set",
       "readOnly": false,
-      "summary": "Set a User or System environment variable"
+      "summary": "Set a User or System environment variable",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": true,
+      "unavailable_reason_offline": "Modifies live User/System environment variables in Registry."
     },
     {
       "id": "shell_filetypes_edit",
       "readOnly": false,
-      "summary": "Update description for a registered file extension"
+      "summary": "Update description for a registered file extension",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": true,
+      "unavailable_reason_offline": "Modifies registered file extension ProgIDs in live Windows Registry."
     },
     {
       "id": "shell_menu_new_toggle",
       "readOnly": false,
-      "summary": "Enable or disable an Explorer 'New' submenu item"
+      "summary": "Enable or disable an Explorer 'New' submenu item",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": true,
+      "unavailable_reason_offline": "Modifies Explorer ShellNew templates in live Windows Registry."
     },
     {
       "id": "shell_menu_toggle",
       "readOnly": false,
-      "summary": "Enable or disable an Explorer context menu verb"
+      "summary": "Enable or disable an Explorer context menu verb",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": true,
+      "unavailable_reason_offline": "Modifies Explorer context menu verbs in live HKCR Registry."
     },
     {
       "id": "shell_openwith_toggle",
       "readOnly": false,
-      "summary": "Enable or disable an application in Explorer's 'Open With' list"
+      "summary": "Enable or disable an application in Explorer's 'Open With' list",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Modifies Explorer OpenWith associations in live Windows Registry."
     },
     {
       "id": "shell_privacy_audit_clean",
       "readOnly": false,
-      "summary": "Clean explicitly selected shell privacy categories (requires AllowMutating + confirm_destructive=true)"
+      "summary": "Clean explicitly selected shell privacy categories (requires AllowMutating + confirm_destructive=true)",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Deletes RunMRU, TypedPaths, WordWheelQuery, or Recent traces on live host."
     },
     {
       "id": "shell_shellex_toggle",
       "readOnly": false,
-      "summary": "Enable or disable an Explorer shell extension by CLSID"
+      "summary": "Enable or disable an Explorer shell extension by CLSID",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": true,
+      "unavailable_reason_offline": "Modifies Explorer ShellEx extension approvals in live Windows Registry."
     },
     {
       "id": "shell_startup_delete",
       "readOnly": false,
-      "summary": "Delete a Windows startup entry from Run registry key"
+      "summary": "Delete a Windows startup entry from Run registry key",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": true,
+      "unavailable_reason_offline": "Deletes Windows startup Run entries from live Registry."
     },
     {
       "id": "shell_startup_toggle",
       "readOnly": false,
-      "summary": "Enable or disable a Windows startup entry via StartupApproved"
+      "summary": "Enable or disable a Windows startup entry via StartupApproved",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": true,
+      "unavailable_reason_offline": "Toggles Windows StartupApproved binary flags in live Registry."
     },
     {
       "id": "shell_uninstall_run",
       "readOnly": false,
-      "summary": "Invoke an installed program's uninstaller"
+      "summary": "Invoke an installed program's uninstaller",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": true,
+      "unavailable_reason_offline": "Executes live host software uninstaller commands."
     },
     {
       "id": "shell_url_proto_toggle",
       "readOnly": false,
-      "summary": "Enable or disable a custom URL protocol handler"
+      "summary": "Enable or disable a custom URL protocol handler",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": true,
+      "unavailable_reason_offline": "Modifies custom URL protocol handlers in live Windows Registry."
     }
   ]
 }
