@@ -6,6 +6,8 @@ Releases follow **GUAP Policy G10** (`YYYY.MM.DD-<h4 >` Git tags; Cargo SemVer `
 ## [Unreleased]
 
 ### Added & Changed
+- **Compensating `guap/rollback` & `--rollback-dir <PATH>`**: Implemented `ActionCommand::rollback()` across **16 restorable** mutating actions (`hw_service_control`, `hw_device_control`, `hw_task_control`, `hw_codec_control`, `proc_thread_control`, and 11 `shell_*` configuration actions), while the **6 irreversible** actions (`proc_terminate`, `proc_close_handle`, `proc_debug_attach`, `shell_uninstall_run`, `shell_com_clean_orphan`, `shell_privacy_audit_clean`) emit `restorable: false` snapshots. Added `--rollback-dir <PATH>` on `sys2rust-mcp` for persistent `*.rollback.json` receipts and `guap/rollback` dispatch advertising `capabilities.experimental.guapRollback = true` with `-32003` policy precedence before `-32602` JSON Schema validation.
+- **Bare `--offline` Flag on `sys2rust-mcp`**: Updated `sys2rust-mcp` CLI parsing to accept bare `--offline` as well as `--offline <PATH>` and `--offline-dir <PATH>` alongside `--tools`.
 - **Automated Security Scanning & Policy G10 Releases**: Added `.github/workflows/codeql.yml` (CodeQL static analysis for Rust and GitHub Actions), enforced `cargo-deny` (`advisories bans licenses sources`), standardized workspace MSRV to Rust `1.89`, and aligned `.github/workflows/release.yml` to Policy G10 (`YYYY.MM.DD-<h4 >`) tags with protected `release-approval` environments.
 
 ## [0.1.0] - 2026-11-23

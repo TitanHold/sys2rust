@@ -14,7 +14,7 @@ Ready-to-submit **WinGet** & **Homebrew** manifests live in [`packaging/`](packa
 1. **`sys2rust-win32`** (**WinSafe `0.0.29`**) — Native zero-GPU Win32 virtual list console (`LVS_OWNERDATA`, ComCtl v6, Per-Monitor DPI v2).
 2. **`sys2rust-iced`** (**Iced `0.14`**) — Cross-platform retained-mode GUI (`wgpu` + `tiny-skia` CPU fallback).
 3. **`sys2rust`** — Unified `clap 4.6` CLI (`proc`, `hw`, `shell`, `pe`, `mcp`, `gui`, `action`, `list`, `diag`) with `--offline` fixtures, `GuapQuery` filtering, and `guap-export` Merkle custody reports.
-4. **`sys2rust-mcp`** — Policy-gated JSON-RPC 2.0 (`2024-11-05`) `stdio` MCP server exposing **70 tools** (**48** read-only `TableProvider`s + **22** policy-gated mutating `ActionCommand`s).
+4. **`sys2rust-mcp`** — Policy-gated JSON-RPC 2.0 (`2024-11-05`) `stdio` MCP server exposing **70 tools** (**48** read-only `TableProvider`s + **22** policy-gated mutating `ActionCommand`s), with pre-execution JSON Schema validation, `capabilities.experimental.guapRollback = true`, **16** compensating `guap/rollback` handlers (**6** irreversible actions fail closed), and `--rollback-dir <PATH>` snapshot persistence.
 
 ---
 
@@ -131,6 +131,7 @@ sys2rust/
 ## R4 Compliance & Non-Admin Fallbacks
 
 - **Graceful Non-Privileged Fallback**: Protected system handles, ETW sessions, and hardware IOCTLs degrade cleanly with explicit `PermissionDenied` / `HardwareNotFound` diagnostics or deterministic `--offline` synthetic backends.
+- **Policy Precedence, Schema Validation & `guap/rollback`**: `sys2rust-mcp` enforces `-32003` policy gates (`ReadOnlyOnly`, `DryRunOnly`, `confirm_destructive`) **before** `-32602` JSON Schema parameter validation, advertises `capabilities.experimental.guapRollback = true` during `initialize`, and supports `--rollback-dir <PATH>` persistence plus bare `--offline` / `--offline-dir <PATH>` flags. Sixteen of the 22 mutating actions support compensating `ActionCommand::rollback()` via `guap/rollback` (`hw_service_control`, `hw_device_control`, `hw_task_control`, `hw_codec_control`, `proc_thread_control`, and 11 `shell_*` configuration actions); the 6 irreversible actions (`proc_terminate`, `proc_close_handle`, `proc_debug_attach`, `shell_uninstall_run`, `shell_com_clean_orphan`, `shell_privacy_audit_clean`) emit `restorable: false` snapshots and reject rollback with `-32602`.
 - **Strict R4 Exclusions**: Excludes `cred2rust`, password/DPAPI extraction, `RunAsDate`, DLL injection, API hooking, and all retired legacy utilities.
 
 ---
@@ -160,6 +161,7 @@ sys2rust gui              # Native Win32 GUI (sys2rust-win32)
 sys2rust gui --iced       # Cross-platform Iced 0.14 GUI (sys2rust-iced)
 sys2rust mcp --tools      # Dump all 70 MCP schemas (48 read-only + 22 mutating)
 sys2rust mcp              # Start ReadOnlyOnly JSON-RPC 2.0 stdio server (see mcp.json)
+sys2rust-mcp --offline --allow-mutating --rollback-dir ./rollbacks  # Standalone MCP with persisted RollbackSnapshots
 ```
 
 ---
