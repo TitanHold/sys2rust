@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sys2rust_core::Sys2RustResult;
+use sys2rust_core::{Sys2RustError, Sys2RustResult};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceEntry {
@@ -161,4 +161,79 @@ pub trait HwBackend: Send + Sync {
     fn control_device(&self, instance_id: &str, enable: bool, dry_run: bool) -> Sys2RustResult<String>;
     fn control_task(&self, task_path: &str, action: &str, dry_run: bool) -> Sys2RustResult<String>;
     fn control_codec(&self, codec_id: &str, enable: bool, dry_run: bool) -> Sys2RustResult<String>;
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnsupportedHwBackend;
+
+impl UnsupportedHwBackend {
+    fn unsupported(feature: &str) -> Sys2RustError {
+        Sys2RustError::NotSupported(format!(
+            "{feature} requires Windows Win32/WMI/SMBIOS APIs (or pass --offline / offline_fixture_dir)"
+        ))
+    }
+}
+
+impl HwBackend for UnsupportedHwBackend {
+    fn list_services(&self) -> Sys2RustResult<Vec<ServiceEntry>> {
+        Err(Self::unsupported("hw_services"))
+    }
+
+    fn list_drivers(&self) -> Sys2RustResult<Vec<DriverEntry>> {
+        Err(Self::unsupported("hw_drivers"))
+    }
+
+    fn list_devices(&self) -> Sys2RustResult<Vec<DeviceEntry>> {
+        Err(Self::unsupported("hw_devices"))
+    }
+
+    fn list_tasks(&self) -> Sys2RustResult<Vec<TaskEntry>> {
+        Err(Self::unsupported("hw_tasks"))
+    }
+
+    fn query_wmi(&self, _namespace: &str, _wql: &str) -> Sys2RustResult<Vec<WmiRowEntry>> {
+        Err(Self::unsupported("hw_wmi"))
+    }
+
+    fn list_firmware_tables(&self) -> Sys2RustResult<Vec<FirmwareTableEntry>> {
+        Err(Self::unsupported("hw_firmware"))
+    }
+
+    fn list_batteries(&self) -> Sys2RustResult<Vec<BatteryEntry>> {
+        Err(Self::unsupported("hw_battery"))
+    }
+
+    fn list_codecs(&self) -> Sys2RustResult<Vec<CodecEntry>> {
+        Err(Self::unsupported("hw_codecs"))
+    }
+
+    fn list_timezones(&self) -> Sys2RustResult<Vec<TimeZoneEntry>> {
+        Err(Self::unsupported("hw_timezones"))
+    }
+
+    fn list_special_folders(&self) -> Sys2RustResult<Vec<SpecialFolderEntry>> {
+        Err(Self::unsupported("hw_special_folders"))
+    }
+
+    fn control_service(
+        &self,
+        _service_name: &str,
+        _action: &str,
+        _startup_type: Option<&str>,
+        _dry_run: bool,
+    ) -> Sys2RustResult<String> {
+        Err(Self::unsupported("hw_service_control"))
+    }
+
+    fn control_device(&self, _instance_id: &str, _enable: bool, _dry_run: bool) -> Sys2RustResult<String> {
+        Err(Self::unsupported("hw_device_control"))
+    }
+
+    fn control_task(&self, _task_path: &str, _action: &str, _dry_run: bool) -> Sys2RustResult<String> {
+        Err(Self::unsupported("hw_task_control"))
+    }
+
+    fn control_codec(&self, _codec_id: &str, _enable: bool, _dry_run: bool) -> Sys2RustResult<String> {
+        Err(Self::unsupported("hw_codec_control"))
+    }
 }

@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sys2rust_core::Sys2RustResult;
+use sys2rust_core::{Sys2RustError, Sys2RustResult};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StartupItem {
@@ -268,4 +268,172 @@ pub trait ShellBackend: Send + Sync {
     fn restore_desktop_icons(&self, profile: &str, dry_run: bool) -> Sys2RustResult<String>;
     fn apply_desktop_icons(&self, icons: &[DesktopIconPosition], dry_run: bool) -> Sys2RustResult<String>;
     fn clean_privacy(&self, categories: &[String], dry_run: bool) -> Sys2RustResult<String>;
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnsupportedShellBackend;
+
+impl UnsupportedShellBackend {
+    fn unsupported(feature: &str) -> Sys2RustError {
+        Sys2RustError::NotSupported(format!(
+            "{feature} requires Windows Registry/Shell APIs (or pass --offline / offline_fixture_dir)"
+        ))
+    }
+}
+
+impl ShellBackend for UnsupportedShellBackend {
+    fn list_startup(&self) -> Sys2RustResult<Vec<StartupItem>> {
+        Err(Self::unsupported("shell_startup"))
+    }
+
+    fn list_uninstall(&self) -> Sys2RustResult<Vec<UninstallItem>> {
+        Err(Self::unsupported("shell_uninstall"))
+    }
+
+    fn list_msi(&self) -> Sys2RustResult<Vec<MsiPackageItem>> {
+        Err(Self::unsupported("shell_msi"))
+    }
+
+    fn list_appx(&self) -> Sys2RustResult<Vec<AppxPkgItem>> {
+        Err(Self::unsupported("shell_appx"))
+    }
+
+    fn list_legacy_uninst(&self) -> Sys2RustResult<Vec<LegacyUninstallItem>> {
+        Err(Self::unsupported("shell_legacy_uninst"))
+    }
+
+    fn list_shellex(&self) -> Sys2RustResult<Vec<ShellExtItem>> {
+        Err(Self::unsupported("shell_shellex"))
+    }
+
+    fn list_menus(&self) -> Sys2RustResult<Vec<ShellMenuItem>> {
+        Err(Self::unsupported("shell_menus"))
+    }
+
+    fn list_menu_new(&self) -> Sys2RustResult<Vec<ShellNewItem>> {
+        Err(Self::unsupported("shell_menu_new"))
+    }
+
+    fn list_filetypes(&self) -> Sys2RustResult<Vec<FileTypeItem>> {
+        Err(Self::unsupported("shell_filetypes"))
+    }
+
+    fn list_openwith(&self) -> Sys2RustResult<Vec<OpenWithItem>> {
+        Err(Self::unsupported("shell_openwith"))
+    }
+
+    fn list_com(&self) -> Sys2RustResult<Vec<ComRegItem>> {
+        Err(Self::unsupported("shell_com"))
+    }
+
+    fn list_url_proto(&self) -> Sys2RustResult<Vec<UrlProtoItem>> {
+        Err(Self::unsupported("shell_url_proto"))
+    }
+
+    fn list_appcompat(&self) -> Sys2RustResult<Vec<AppCompatItem>> {
+        Err(Self::unsupported("shell_appcompat"))
+    }
+
+    fn list_mui_ver(&self) -> Sys2RustResult<Vec<MuiVerItem>> {
+        Err(Self::unsupported("shell_mui_ver"))
+    }
+
+    fn list_ext_view(&self) -> Sys2RustResult<Vec<ExplorerExtItem>> {
+        Err(Self::unsupported("shell_ext_view"))
+    }
+
+    fn list_env_vars(&self) -> Sys2RustResult<Vec<EnvVarItem>> {
+        Err(Self::unsupported("shell_env_vars"))
+    }
+
+    fn list_desktop_icons(&self) -> Sys2RustResult<Vec<DesktopIconItem>> {
+        Err(Self::unsupported("shell_desktop_icons"))
+    }
+
+    fn list_tray_icons(&self) -> Sys2RustResult<Vec<TrayIconItem>> {
+        Err(Self::unsupported("shell_tray_icons"))
+    }
+
+    fn audit_privacy(&self) -> Sys2RustResult<Vec<PrivacyAuditItem>> {
+        Err(Self::unsupported("shell_privacy_audit"))
+    }
+
+    fn toggle_startup(&self, _entry_name: &str, _enable: bool, _dry_run: bool) -> Sys2RustResult<String> {
+        Err(Self::unsupported("shell_startup_toggle"))
+    }
+
+    fn delete_startup(&self, _entry_name: &str, _dry_run: bool) -> Sys2RustResult<String> {
+        Err(Self::unsupported("shell_startup_delete"))
+    }
+
+    fn restore_startup_run(
+        &self,
+        _entry_name: &str,
+        _location: &str,
+        _command_line: &str,
+        _disabled: bool,
+        _dry_run: bool,
+    ) -> Sys2RustResult<String> {
+        Err(Self::unsupported("shell_startup_restore"))
+    }
+
+    fn run_uninstall(&self, _display_name: &str, _quiet: bool, _dry_run: bool) -> Sys2RustResult<String> {
+        Err(Self::unsupported("shell_uninstall_run"))
+    }
+
+    fn toggle_shellex(&self, _clsid: &str, _enable: bool, _dry_run: bool) -> Sys2RustResult<String> {
+        Err(Self::unsupported("shell_shellex_toggle"))
+    }
+
+    fn toggle_menu(&self, _menu_key: &str, _enable: bool, _dry_run: bool) -> Sys2RustResult<String> {
+        Err(Self::unsupported("shell_menu_toggle"))
+    }
+
+    fn toggle_menu_new(&self, _extension: &str, _enable: bool, _dry_run: bool) -> Sys2RustResult<String> {
+        Err(Self::unsupported("shell_menu_new_toggle"))
+    }
+
+    fn edit_filetype(&self, _extension: &str, _description: &str, _dry_run: bool) -> Sys2RustResult<String> {
+        Err(Self::unsupported("shell_filetype_edit"))
+    }
+
+    fn toggle_openwith(&self, _app_name: &str, _enable: bool, _dry_run: bool) -> Sys2RustResult<String> {
+        Err(Self::unsupported("shell_openwith_toggle"))
+    }
+
+    fn clean_com_orphan(&self, _dll_path: &str, _dry_run: bool) -> Sys2RustResult<String> {
+        Err(Self::unsupported("shell_com_clean"))
+    }
+
+    fn toggle_url_proto(&self, _protocol: &str, _enable: bool, _dry_run: bool) -> Sys2RustResult<String> {
+        Err(Self::unsupported("shell_url_proto_toggle"))
+    }
+
+    fn set_appcompat(&self, _exe_path: &str, _layers: &str, _scope: &str, _dry_run: bool) -> Sys2RustResult<String> {
+        Err(Self::unsupported("shell_appcompat_set"))
+    }
+
+    fn delete_appcompat(&self, _exe_path: &str, _scope: &str, _dry_run: bool) -> Sys2RustResult<String> {
+        Err(Self::unsupported("shell_appcompat_delete"))
+    }
+
+    fn set_env_var(&self, _scope: &str, _name: &str, _value: &str, _dry_run: bool) -> Sys2RustResult<String> {
+        Err(Self::unsupported("shell_env_set"))
+    }
+
+    fn delete_env_var(&self, _scope: &str, _name: &str, _dry_run: bool) -> Sys2RustResult<String> {
+        Err(Self::unsupported("shell_env_delete"))
+    }
+
+    fn restore_desktop_icons(&self, _profile: &str, _dry_run: bool) -> Sys2RustResult<String> {
+        Err(Self::unsupported("shell_desktop_icons_restore"))
+    }
+
+    fn apply_desktop_icons(&self, _icons: &[DesktopIconPosition], _dry_run: bool) -> Sys2RustResult<String> {
+        Err(Self::unsupported("shell_desktop_icons_apply"))
+    }
+
+    fn clean_privacy(&self, _categories: &[String], _dry_run: bool) -> Sys2RustResult<String> {
+        Err(Self::unsupported("shell_privacy_audit_clean"))
+    }
 }

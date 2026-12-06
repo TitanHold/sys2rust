@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sys2rust_core::Sys2RustResult;
 use sys2rust_core::binary::{decode_utf16le, decode_utf16le_nul, read_u32_le, read_u64_le};
+use sys2rust_core::{Sys2RustError, Sys2RustResult};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcessEntry {
@@ -202,6 +202,92 @@ pub trait ProcBackend: Send + Sync {
     fn control_thread(&self, tid: u32, suspend: bool, dry_run: bool) -> Sys2RustResult<String>;
     fn close_remote_handle(&self, pid: u32, handle: u64, dry_run: bool) -> Sys2RustResult<String>;
     fn attach_debugger_probe(&self, pid: u32, timeout_ms: u64, dry_run: bool) -> Sys2RustResult<Vec<DebugEventEntry>>;
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnsupportedProcBackend;
+
+impl UnsupportedProcBackend {
+    fn unsupported(feature: &str) -> Sys2RustError {
+        Sys2RustError::NotSupported(format!(
+            "{feature} requires Windows Win32/NT/ETW APIs (or pass --offline / offline_fixture_dir)"
+        ))
+    }
+}
+
+impl ProcBackend for UnsupportedProcBackend {
+    fn list_processes(&self) -> Sys2RustResult<Vec<ProcessEntry>> {
+        Err(Self::unsupported("proc_list"))
+    }
+
+    fn list_threads(&self, _pid_filter: Option<u32>) -> Sys2RustResult<Vec<ThreadEntry>> {
+        Err(Self::unsupported("proc_threads"))
+    }
+
+    fn list_loaded_dlls(&self, _pid_filter: Option<u32>) -> Sys2RustResult<Vec<LoadedDllEntry>> {
+        Err(Self::unsupported("proc_dlls"))
+    }
+
+    fn list_handles(&self, _pid_filter: Option<u32>) -> Sys2RustResult<Vec<HandleEntry>> {
+        Err(Self::unsupported("proc_handles"))
+    }
+
+    fn list_open_files(&self, _pid_filter: Option<u32>) -> Sys2RustResult<Vec<OpenFileEntry>> {
+        Err(Self::unsupported("proc_open_files"))
+    }
+
+    fn collect_file_activity(&self) -> Sys2RustResult<Vec<FileActivityEntry>> {
+        Err(Self::unsupported("proc_file_activity"))
+    }
+
+    fn list_heap_blocks(&self, _pid_filter: Option<u32>) -> Sys2RustResult<Vec<HeapBlockEntry>> {
+        Err(Self::unsupported("proc_heap"))
+    }
+
+    fn list_gdi_counts(&self, _pid_filter: Option<u32>) -> Sys2RustResult<Vec<GdiProcessEntry>> {
+        Err(Self::unsupported("proc_gdi"))
+    }
+
+    fn detect_hung_windows(&self) -> Sys2RustResult<Vec<HungWindowEntry>> {
+        Err(Self::unsupported("proc_hung_windows"))
+    }
+
+    fn list_debug_events(&self, _pid_filter: Option<u32>) -> Sys2RustResult<Vec<DebugEventEntry>> {
+        Err(Self::unsupported("proc_debug_events"))
+    }
+
+    fn list_memory_regions(&self, _pid_filter: Option<u32>) -> Sys2RustResult<Vec<MemoryRegionEntry>> {
+        Err(Self::unsupported("proc_memory"))
+    }
+
+    fn list_process_env(&self, _pid_filter: Option<u32>) -> Sys2RustResult<Vec<ProcessEnvEntry>> {
+        Err(Self::unsupported("proc_env"))
+    }
+
+    fn collect_etw_lifecycle(&self) -> Sys2RustResult<Vec<EtwLifecycleEntry>> {
+        Err(Self::unsupported("proc_etw_lifecycle"))
+    }
+
+    fn terminate_process(&self, _pid: u32, _exit_code: u32, _dry_run: bool) -> Sys2RustResult<String> {
+        Err(Self::unsupported("proc_terminate"))
+    }
+
+    fn control_thread(&self, _tid: u32, _suspend: bool, _dry_run: bool) -> Sys2RustResult<String> {
+        Err(Self::unsupported("proc_thread_control"))
+    }
+
+    fn close_remote_handle(&self, _pid: u32, _handle: u64, _dry_run: bool) -> Sys2RustResult<String> {
+        Err(Self::unsupported("proc_handle_close"))
+    }
+
+    fn attach_debugger_probe(
+        &self,
+        _pid: u32,
+        _timeout_ms: u64,
+        _dry_run: bool,
+    ) -> Sys2RustResult<Vec<DebugEventEntry>> {
+        Err(Self::unsupported("proc_debug_probe"))
+    }
 }
 
 /// Bounded timeout worker wrapper preventing `NtQueryObject(ObjectNameInformation)` from

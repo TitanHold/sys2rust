@@ -38,6 +38,9 @@ pub enum Sys2RustError {
         message: String,
     },
 
+    #[error("[NOT_SUPPORTED] unsupported on this platform: {0}")]
+    NotSupported(String),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -88,5 +91,12 @@ mod tests {
         };
         let te_src: TableError = src.into();
         assert!(te_src.to_string().contains("[SOURCE_UNAVAILABLE]"));
+
+        let unsup = Sys2RustError::NotSupported("hw_services requires Windows".to_string());
+        let te_unsup: TableError = unsup.into();
+        assert!(te_unsup.to_string().contains("[NOT_SUPPORTED]"));
+
+        let mcp_unsup: McpToolError = Sys2RustError::NotSupported("proc_list requires Windows".to_string()).into();
+        assert!(matches!(mcp_unsup, McpToolError::ExecutionFailed(msg) if msg.contains("[NOT_SUPPORTED]")));
     }
 }
