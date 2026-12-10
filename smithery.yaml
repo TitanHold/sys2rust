@@ -3,7 +3,7 @@
 name: sys2rust-mcp
 version: "0.1.0"
 description: "48-tool Windows process/ETW, hardware/SMBIOS/ACPI, shell/registry, and pure-Rust PE32/PE32+/.NET inspection suite with read-only default MCP server"
-repository: "https://github.com/adpaolucci/sys2rust"
+repository: "https://github.com/TitanHold/sys2rust"
 license: "Apache-2.0"
 
 entrypoint:

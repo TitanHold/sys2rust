@@ -2,7 +2,7 @@
   "name": "Sys2Rust System, Shell & PE Workstation",
   "version": "0.1.0",
   "description": "48-tool pure-Rust & Win32/ETW Windows process, hardware/firmware, shell/registry, and PE32/PE32+/.NET inspection suite with dual Win32/Iced GUIs, CLI, Merkle custody reports, and policy-gated MCP server.",
-  "repository": "https://github.com/adpaolucci/sys2rust",
+  "repository": "https://github.com/TitanHold/sys2rust",
   "homepage": "https://guap.ca/sys2rust/",
   "license": "Apache-2.0",
   "binaries": [

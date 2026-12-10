@@ -1,6 +1,6 @@
 # `sys2rust` — 48-Tool Pure-Rust Windows Process, Hardware, Shell & PE/.NET Inspection Suite
 
-Part of the **GUAP** Ecosystem (`guap.ca`) • [**Project Hub & Web Documentation: https://guap.ca/sys2rust/**](https://guap.ca/sys2rust/) • [**Project Wiki**](https://github.com/adpaolucci/sys2rust/wiki)
+Part of the **GUAP** Ecosystem (`guap.ca`) • [**Project Hub & Web Documentation: https://guap.ca/sys2rust/**](https://guap.ca/sys2rust/) • [**Project Wiki**](https://github.com/TitanHold/sys2rust/wiki)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Rust: 2024](https://img.shields.io/badge/Rust-2024%20(1.89%2B)-orange.svg)](Cargo.toml)
@@ -12,7 +12,7 @@ Part of the **GUAP** Ecosystem (`guap.ca`) • [**Project Hub & Web Documentatio
 
 Ready-to-submit **WinGet** & **Homebrew** manifests live in [`packaging/`](packaging/README.md).
 
-**`sys2rust`** is a 100% pure-Rust 48-tool Windows process/ETW, hardware/SMBIOS/ACPI firmware, shell/registry extension, and PE32/PE32+/ECMA-335 `.NET` inspection suite built on [`guap-kit`](https://github.com/adpaolucci/guap-kit):
+**`sys2rust`** is a 100% pure-Rust 48-tool Windows process/ETW, hardware/SMBIOS/ACPI firmware, shell/registry extension, and PE32/PE32+/ECMA-335 `.NET` inspection suite built on [`guap-kit`](https://github.com/TitanHold/guap-kit):
 1. **`sys2rust-win32`** (**WinSafe `0.0.29`**) — Native zero-GPU Win32 virtual list console (`LVS_OWNERDATA`, ComCtl v6, Per-Monitor DPI v2).
 2. **`sys2rust-iced`** (**Iced `0.14`**) — Cross-platform retained-mode GUI (`wgpu` + `tiny-skia` CPU fallback).
 3. **`sys2rust`** — Unified `clap 4.6` CLI (`proc`, `hw`, `shell`, `pe`, `mcp`, `gui`, `action`, `list`, `diag`) with `--offline` fixtures, `GuapQuery` filtering, and `guap-export` Merkle custody reports.
@@ -179,17 +179,17 @@ cargo build --workspace --release --offline
 
 ## Wiki Documentation
 
-Browse the full [`sys2rust` Project Wiki](https://github.com/adpaolucci/sys2rust/wiki):
-- [Architecture](https://github.com/adpaolucci/sys2rust/wiki/Architecture)
-- [System Diagnostics, PE & 48-Tool Matrix](https://github.com/adpaolucci/sys2rust/wiki/System-Diagnostics-PE-and-48-Tool-Matrix)
-- [CLI Reference](https://github.com/adpaolucci/sys2rust/wiki/CLI-Reference)
-- [Dual-GUI Guide (Win32 & Iced)](https://github.com/adpaolucci/sys2rust/wiki/Dual-GUI-Guide)
-- [GUI Framework Decision & Comparison](https://github.com/adpaolucci/sys2rust/wiki/GUI-Framework-Decision-and-Comparison)
-- [MCP Server Guide](https://github.com/adpaolucci/sys2rust/wiki/MCP-Server-Guide)
-- [Reports & Forensic Exports](https://github.com/adpaolucci/sys2rust/wiki/Reports-and-Forensic-Exports)
-- [Validation Rules & Status Codes](https://github.com/adpaolucci/sys2rust/wiki/Validation-Rules-and-Status-Codes)
-- [Building, Testing & CI/CD](https://github.com/adpaolucci/sys2rust/wiki/Building-Testing-and-CI-CD)
-- [Security & Stability](https://github.com/adpaolucci/sys2rust/wiki/Security-and-Stability)
+Browse the full [`sys2rust` Project Wiki](https://github.com/TitanHold/sys2rust/wiki):
+- [Architecture](https://github.com/TitanHold/sys2rust/wiki/Architecture)
+- [System Diagnostics, PE & 48-Tool Matrix](https://github.com/TitanHold/sys2rust/wiki/System-Diagnostics-PE-and-48-Tool-Matrix)
+- [CLI Reference](https://github.com/TitanHold/sys2rust/wiki/CLI-Reference)
+- [Dual-GUI Guide (Win32 & Iced)](https://github.com/TitanHold/sys2rust/wiki/Dual-GUI-Guide)
+- [GUI Framework Decision & Comparison](https://github.com/TitanHold/sys2rust/wiki/GUI-Framework-Decision-and-Comparison)
+- [MCP Server Guide](https://github.com/TitanHold/sys2rust/wiki/MCP-Server-Guide)
+- [Reports & Forensic Exports](https://github.com/TitanHold/sys2rust/wiki/Reports-and-Forensic-Exports)
+- [Validation Rules & Status Codes](https://github.com/TitanHold/sys2rust/wiki/Validation-Rules-and-Status-Codes)
+- [Building, Testing & CI/CD](https://github.com/TitanHold/sys2rust/wiki/Building-Testing-and-CI-CD)
+- [Security & Stability](https://github.com/TitanHold/sys2rust/wiki/Security-and-Stability)
 
 ## License
 
