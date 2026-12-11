@@ -510,6 +510,209 @@ pub fn extract_exe_from_cmdline(cmd: &str) -> String {
     }
 }
 
+/// Safely parsed Windows registry `UninstallString` / `QuietUninstallString` ready for `CreateProcessW`
+/// with explicit `lpApplicationName` (mitigating `C:\Program.exe` unquoted-path interception, Audit W06).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedUninstallCommand {
+    /// Exact unquoted absolute `.exe` path for `CreateProcessW` `lpApplicationName`.
+    pub application: String,
+    /// Trimmed argument tail following the executable token.
+    pub arguments: String,
+    /// Canonical command line with double-quoted `argv[0]` for `CreateProcessW` `lpCommandLine`.
+    pub command_line: String,
+}
+
+fn expand_percent_vars_with<F>(input: &str, lookup: F) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open) = rest.find('%') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        if let Some(close) = after.find('%') {
+            let name = &after[..close];
+            if !name.is_empty()
+                && let Some(val) = lookup(name)
+            {
+                out.push_str(&val);
+            } else {
+                out.push('%');
+                out.push_str(name);
+                out.push('%');
+            }
+            rest = &after[close + 1..];
+        } else {
+            out.push('%');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_windows_absolute_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    let is_drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/');
+    let is_unc = path.starts_with(r"\\") && path[2..].split('\\').filter(|s| !s.is_empty()).count() >= 2;
+    is_drive || is_unc
+}
+
+fn contains_parent_traversal(path: &str) -> bool {
+    path.split(['\\', '/']).any(|seg| seg == "..")
+}
+
+fn find_unquoted_exe_boundary(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 4 {
+        return None;
+    }
+    let mut slash_fallback = None;
+    for i in 0..=bytes.len() - 4 {
+        if s.get(i..i + 4).is_some_and(|sub| sub.eq_ignore_ascii_case(".exe")) {
+            let end = i + 4;
+            if end == bytes.len() || bytes[end].is_ascii_whitespace() {
+                return Some(end);
+            }
+            if bytes[end] == b'/' && slash_fallback.is_none() {
+                let tail = &s[end + 1..];
+                if !tail.contains('\\') && !tail.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b".exe")) {
+                    slash_fallback = Some(end);
+                }
+            }
+        }
+    }
+    slash_fallback
+}
+
+/// Parse an `UninstallString` / `QuietUninstallString` against an explicit `System32` directory
+/// and environment lookup callback.
+pub fn parse_uninstall_command_with<F>(
+    raw: &str,
+    system32_dir: &Path,
+    env_lookup: F,
+) -> Sys2RustResult<ParsedUninstallCommand>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if raw.contains('\0') || raw.chars().any(|c| matches!(c, '\r' | '\n')) {
+        return Err(Sys2RustError::InvalidArgument(
+            "invalid UninstallString: NUL and newline characters are forbidden".to_string(),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Sys2RustError::InvalidArgument(
+            "invalid UninstallString: command is empty".to_string(),
+        ));
+    }
+
+    let (raw_exe, raw_args) = if let Some(after_quote) = trimmed.strip_prefix('"') {
+        let Some(close_idx) = after_quote.find('"') else {
+            return Err(Sys2RustError::InvalidArgument(format!(
+                "invalid UninstallString '{raw}': unclosed leading quote"
+            )));
+        };
+        let exe_token = after_quote[..close_idx].trim();
+        let rest = after_quote[close_idx + 1..].trim();
+        (exe_token, rest)
+    } else {
+        let mut bare_sys_match = None;
+        for prefix in ["msiexec.exe", "msiexec", "rundll32.exe", "rundll32"] {
+            if trimmed.len() >= prefix.len()
+                && trimmed
+                    .get(..prefix.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            {
+                let rem = &trimmed[prefix.len()..];
+                if rem.is_empty() || rem.starts_with(char::is_whitespace) || rem.starts_with('/') {
+                    bare_sys_match = Some((&trimmed[..prefix.len()], rem.trim()));
+                    break;
+                }
+            }
+        }
+        if let Some(matched) = bare_sys_match {
+            matched
+        } else if let Some(end_idx) = find_unquoted_exe_boundary(trimmed) {
+            (&trimmed[..end_idx], trimmed[end_idx..].trim())
+        } else {
+            return Err(Sys2RustError::InvalidArgument(format!(
+                "invalid or ambiguous unquoted UninstallString '{raw}': expected quoted executable, explicit '.exe' boundary, or msiexec.exe"
+            )));
+        }
+    };
+
+    if raw_exe.is_empty() || raw_exe.contains('"') {
+        return Err(Sys2RustError::InvalidArgument(format!(
+            "invalid executable token in UninstallString '{raw}'"
+        )));
+    }
+
+    let expanded_exe = if raw_exe.contains('%') {
+        expand_percent_vars_with(raw_exe, &env_lookup)
+    } else {
+        raw_exe.to_string()
+    };
+    let expanded_trimmed = expanded_exe.trim();
+
+    let application = if !expanded_trimmed.contains(['\\', '/', ':']) {
+        if expanded_trimmed.eq_ignore_ascii_case("msiexec") || expanded_trimmed.eq_ignore_ascii_case("msiexec.exe") {
+            system32_dir.join("msiexec.exe").to_string_lossy().into_owned()
+        } else if expanded_trimmed.eq_ignore_ascii_case("rundll32")
+            || expanded_trimmed.eq_ignore_ascii_case("rundll32.exe")
+        {
+            system32_dir.join("rundll32.exe").to_string_lossy().into_owned()
+        } else {
+            return Err(Sys2RustError::InvalidArgument(format!(
+                "refusing relative uninstaller executable '{expanded_trimmed}' without absolute path"
+            )));
+        }
+    } else {
+        if !is_windows_absolute_path(expanded_trimmed) {
+            return Err(Sys2RustError::InvalidArgument(format!(
+                "uninstaller path '{expanded_trimmed}' must be an absolute drive or UNC path"
+            )));
+        }
+        if contains_parent_traversal(expanded_trimmed) {
+            return Err(Sys2RustError::InvalidArgument(format!(
+                "uninstaller path '{expanded_trimmed}' must not contain '..' traversal"
+            )));
+        }
+        let has_exe_ext = expanded_trimmed
+            .len()
+            .checked_sub(4)
+            .and_then(|idx| expanded_trimmed.get(idx..))
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(".exe"));
+        if !has_exe_ext {
+            return Err(Sys2RustError::InvalidArgument(format!(
+                "uninstaller path '{expanded_trimmed}' must target a '.exe' binary"
+            )));
+        }
+        expanded_trimmed.to_string()
+    };
+
+    let arguments = raw_args.to_string();
+    let command_line = if arguments.is_empty() {
+        format!("\"{application}\"")
+    } else {
+        format!("\"{application}\" {arguments}")
+    };
+
+    Ok(ParsedUninstallCommand {
+        application,
+        arguments,
+        command_line,
+    })
+}
+
+/// Parse an `UninstallString` / `QuietUninstallString` using the host environment and `System32` path.
+pub fn parse_uninstall_command(raw: &str, system32_dir: &Path) -> Sys2RustResult<ParsedUninstallCommand> {
+    parse_uninstall_command_with(raw, system32_dir, |name| {
+        std::env::vars().find_map(|(k, v)| k.eq_ignore_ascii_case(name).then_some(v))
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartupHive {
     Hkcu,
@@ -699,6 +902,106 @@ mod validator_tests {
             assert!(
                 resolve_desktop_profile_path(bad).is_err(),
                 "expected traversal/path rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn uninstall_command_parser_blocks_unquoted_space_hijacking_and_resolves_msiexec() {
+        let sys32 = Path::new(r"C:\Windows\System32");
+        let env_fn = |name: &str| -> Option<String> {
+            match name.to_ascii_lowercase().as_str() {
+                "programfiles" => Some(r"C:\Program Files".to_string()),
+                "localappdata" => Some(r"C:\Users\Alice\AppData\Local".to_string()),
+                _ => None,
+            }
+        };
+
+        // 1. Quoted executable with spaces and arguments
+        let quoted =
+            parse_uninstall_command_with(r#""C:\Program Files\7-Zip\Uninstall.exe" /S --quiet"#, sys32, env_fn)
+                .unwrap();
+        assert_eq!(quoted.application, r"C:\Program Files\7-Zip\Uninstall.exe");
+        assert_eq!(quoted.arguments, "/S --quiet");
+        assert_eq!(
+            quoted.command_line,
+            r#""C:\Program Files\7-Zip\Uninstall.exe" /S --quiet"#
+        );
+
+        // 2. Unquoted executable with spaces (mitigates C:\Program.exe interception!)
+        let unquoted = parse_uninstall_command_with(
+            r"C:\Program Files\Vendor Suite\My App\unins000.exe /VERYSILENT /NORESTART",
+            sys32,
+            env_fn,
+        )
+        .unwrap();
+        assert_eq!(
+            unquoted.application,
+            r"C:\Program Files\Vendor Suite\My App\unins000.exe"
+        );
+        assert_eq!(unquoted.arguments, "/VERYSILENT /NORESTART");
+        assert_eq!(
+            unquoted.command_line,
+            r#""C:\Program Files\Vendor Suite\My App\unins000.exe" /VERYSILENT /NORESTART"#
+        );
+
+        // 3. Unquoted path containing `.exe` inside a directory segment AND `.exe` inside arguments
+        let nested_exe = parse_uninstall_command_with(
+            r#"C:\Program Files\Suite.exe.v2\Uninst.EXE /helper "C:\Temp\cleanup.exe""#,
+            sys32,
+            env_fn,
+        )
+        .unwrap();
+        assert_eq!(nested_exe.application, r"C:\Program Files\Suite.exe.v2\Uninst.EXE");
+        assert_eq!(nested_exe.arguments, r#"/helper "C:\Temp\cleanup.exe""#);
+
+        // 4. Bare MsiExec.exe (with space, without space before `/X`, and without `.exe` suffix)
+        for msi_cmd in [
+            "MsiExec.exe /X{23170F69-40C1-278A-1000-000100020000} /qn",
+            "MsiExec.exe/I{23170F69-40C1-278A-1000-000100020000}",
+            "msiexec /x {23170F69-40C1-278A-1000-000100020000}",
+            r#""msiexec.exe" /X{23170F69-40C1-278A-1000-000100020000}"#,
+        ] {
+            let parsed = parse_uninstall_command_with(msi_cmd, sys32, env_fn).unwrap();
+            assert_eq!(
+                parsed.application,
+                sys32.join("msiexec.exe").to_string_lossy().into_owned()
+            );
+            assert!(parsed.arguments.starts_with('/'));
+            assert!(parsed.command_line.starts_with('"'));
+        }
+
+        // 5. Environment-variable-prefixed path
+        let expanded = parse_uninstall_command_with(
+            r#""%LocalAppData%\Programs\MyApp\Uninstall MyApp.exe" --uninstall"#,
+            sys32,
+            env_fn,
+        )
+        .unwrap();
+        assert_eq!(
+            expanded.application,
+            r"C:\Users\Alice\AppData\Local\Programs\MyApp\Uninstall MyApp.exe"
+        );
+        assert_eq!(expanded.arguments, "--uninstall");
+
+        // 6. Rejections: ambiguous unquoted spaces without `.exe`, relative paths, traversal, unclosed quotes, NUL/LF
+        for bad in [
+            "",
+            "   ",
+            r"C:\Program Files\Vendor\uninstall /S",
+            r#"  "C:\Program Files\Vendor\uninstall.exe /S"#,
+            r#""""#,
+            "uninstall.exe /S",
+            r"relative\dir\uninstall.exe /S",
+            r#" "..\evil.exe" /S "#,
+            r#" "C:\Program Files\..\..\evil.exe" "#,
+            r#" "C:\Program Files\Vendor\script.bat" /S "#,
+            "C:\\Program Files\\App\\uninstall.exe\0/S",
+            "C:\\Program Files\\App\\uninstall.exe\ncalc.exe",
+        ] {
+            assert!(
+                parse_uninstall_command_with(bad, sys32, env_fn).is_err(),
+                "expected rejection for malformed/unsafe UninstallString {bad:?}"
             );
         }
     }

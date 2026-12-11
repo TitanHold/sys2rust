@@ -14,7 +14,7 @@ Installed portable command aliases: `sys2rust`, `sys2rust-win32`, `sys2rust-iced
 ## 2. Homebrew (`macOS` & `Linux`)
 
 ```bash
-brew install adpaolucci/tap/sys2rust
+brew install TitanHold/tap/sys2rust
 brew install --formula ./packaging/homebrew/sys2rust.rb
 brew test sys2rust
 ```

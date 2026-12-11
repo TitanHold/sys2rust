@@ -100,6 +100,7 @@ fn pwstr_to_string(ptr: PWSTR) -> String {
     if ptr.0.is_null() {
         return String::new();
     }
+    // SAFETY: Non-null `PWSTR` returned by Win32 SCM / Shell / Media Foundation APIs points to NUL-terminated UTF-16.
     unsafe { ptr.to_string().unwrap_or_default() }
 }
 
@@ -109,6 +110,7 @@ struct ComGuard {
 
 impl ComGuard {
     fn init() -> Self {
+        // SAFETY: Initializes COM multithreaded apartment on the current thread.
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         // Both S_OK and S_FALSE require a matching CoUninitialize; RPC_E_CHANGED_MODE does not.
         Self {
@@ -120,6 +122,7 @@ impl ComGuard {
 impl Drop for ComGuard {
     fn drop(&mut self) {
         if self.should_uninit {
+            // SAFETY: Balanced with `CoInitializeEx` returning `S_OK` or `S_FALSE` on the same thread.
             unsafe {
                 CoUninitialize();
             }
@@ -135,6 +138,7 @@ struct MftActivateGuard {
 impl Drop for MftActivateGuard {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
+            // SAFETY: `MFTEnum2` allocated `self.count` initialized `Option<IMFActivate>` items in a `CoTaskMemAlloc` array.
             unsafe {
                 for i in 0..self.count {
                     std::ptr::drop_in_place(self.ptr.add(i));
@@ -150,6 +154,7 @@ fn query_driver_version_info(path: &str) -> (String, String, String) {
         return (String::new(), String::new(), String::new());
     }
     let wide = wide_z(path);
+    // SAFETY: Queries PE version resource into 8-byte aligned `AlignedBuf` and copies validated interior UTF-16 slices.
     unsafe {
         let mut h = 0u32;
         let sz = GetFileVersionInfoSizeW(PCWSTR(wide.as_ptr()), Some(&mut h));
@@ -226,6 +231,7 @@ fn map_reg_io_error(operation: &'static str, err: std::io::Error) -> Sys2RustErr
 }
 
 fn list_drivers_via_scm(windir: &str) -> Sys2RustResult<Vec<DriverEntry>> {
+    // SAFETY: Enumerates kernel driver services via SCM into 8-byte aligned `AlignedBuf`, bounds-checks `returned`, and closes all `SC_HANDLE`s.
     unsafe {
         let scm = OpenSCManagerW(None, None, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE)
             .map_err(|e| map_win32_error("OpenSCManagerW", e))?;
@@ -346,6 +352,7 @@ fn list_drivers_via_scm(windir: &str) -> Sys2RustResult<Vec<DriverEntry>> {
 }
 
 fn variant_to_string(v: &VARIANT) -> String {
+    // SAFETY: Inspects `v.Anonymous.Anonymous.vt` tag before accessing the corresponding `VARIANT` union arm or `SAFEARRAY`.
     unsafe {
         let vt = v.Anonymous.Anonymous.vt;
         if vt == VT_EMPTY || vt == VT_NULL {
@@ -385,6 +392,7 @@ fn variant_to_string(v: &VARIANT) -> String {
 
 impl HwBackend for LiveHwBackend {
     fn list_services(&self) -> Sys2RustResult<Vec<ServiceEntry>> {
+        // SAFETY: Enumerates Win32 services via SCM into 8-byte aligned `AlignedBuf`, bounds-checks `returned`, and closes all `SC_HANDLE`s.
         unsafe {
             let scm = OpenSCManagerW(None, None, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE).map_err(|_| {
                 Sys2RustError::PermissionDenied {
@@ -506,6 +514,7 @@ impl HwBackend for LiveHwBackend {
 
     fn list_drivers(&self) -> Sys2RustResult<Vec<DriverEntry>> {
         let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
+        // SAFETY: Queries required byte size from `EnumDeviceDrivers` first, allocates exact pointer vector `addrs`, and queries bounded UTF-16 driver filenames.
         unsafe {
             let mut needed = 0u32;
             let _ = EnumDeviceDrivers(std::ptr::null_mut(), 0, &mut needed);
@@ -565,6 +574,7 @@ impl HwBackend for LiveHwBackend {
     }
 
     fn list_devices(&self) -> Sys2RustResult<Vec<DeviceEntry>> {
+        // SAFETY: Opens PnP device info list via `SetupDiGetClassDevsW`, initializes `SP_DEVINFO_DATA.cbSize`, reads bounded properties, and destroys `hdev` before returning.
         unsafe {
             let Ok(hdev) = SetupDiGetClassDevsW(None, None, None, DIGCF_ALLCLASSES) else {
                 return Err(Sys2RustError::SourceUnavailable {
@@ -654,6 +664,7 @@ impl HwBackend for LiveHwBackend {
         let mut out = Vec::new();
         {
             let _com = ComGuard::init();
+            // SAFETY: COM is initialized via `_com`; queries `ITaskService` root folder and bounded child tasks/subfolders.
             unsafe {
                 if let Ok(service) = CoCreateInstance::<_, ITaskService>(&TaskScheduler, None, CLSCTX_ALL)
                     && service
@@ -667,6 +678,7 @@ impl HwBackend for LiveHwBackend {
                     && let Ok(root) = service.GetFolder(&BSTR::from(r"\"))
                 {
                     fn walk_folder(folder: &ITaskFolder, path: &str, out: &mut Vec<TaskEntry>) {
+                        // SAFETY: Read-only COM enumeration of registered tasks and subfolders on valid `ITaskFolder`.
                         unsafe {
                             if let Ok(tasks) = folder.GetTasks(1)
                                 && let Ok(count) = tasks.Count()
@@ -733,6 +745,7 @@ impl HwBackend for LiveHwBackend {
         let query = if wql.is_empty() { &self.cfg.wmi_query } else { wql };
 
         let _com = ComGuard::init();
+        // SAFETY: COM is initialized via `_com`; connects to WMI namespace, sets impersonation blanket, iterates `IEnumWbemClassObject`, and frees each `VARIANT` and `SAFEARRAY`.
         unsafe {
             let locator: IWbemLocator =
                 CoCreateInstance(&WbemLocator, None, CLSCTX_ALL).map_err(|e| Sys2RustError::SourceUnavailable {
@@ -841,6 +854,7 @@ impl HwBackend for LiveHwBackend {
 
     fn list_firmware_tables(&self) -> Sys2RustResult<Vec<FirmwareTableEntry>> {
         let mut out = Vec::new();
+        // SAFETY: Queries required buffer sizes via `EnumSystemFirmwareTables`/`GetSystemFirmwareTable(..., None)` before reading bounded byte vectors.
         unsafe {
             for (sig_str, sig_u32) in [
                 ("RSMB", u32::from_be_bytes(*b"RSMB")),
@@ -877,6 +891,7 @@ impl HwBackend for LiveHwBackend {
     }
 
     fn list_batteries(&self) -> Sys2RustResult<Vec<BatteryEntry>> {
+        // SAFETY: Enumerates `GUID_DEVICE_BATTERY` interfaces via `SetupDi*` with aligned `AlignedBuf`, issues typed `IOCTL_BATTERY_*` calls, and closes all handles.
         unsafe {
             let Ok(hdev) = SetupDiGetClassDevsW(
                 Some(&GUID_DEVICE_BATTERY),
@@ -1031,6 +1046,7 @@ impl HwBackend for LiveHwBackend {
         // 1. Media Foundation Transforms via MFTEnum2
         {
             let _com = ComGuard::init();
+            // SAFETY: COM is initialized via `_com`; `MftActivateGuard` releases and frees `pp_act`, and `GetAllocatedString` buffers are freed with `CoTaskMemFree`.
             unsafe {
                 for (label, cat) in [
                     ("MFT Video Decoder", MFT_CATEGORY_VIDEO_DECODER),
@@ -1132,6 +1148,7 @@ impl HwBackend for LiveHwBackend {
             .ok();
         let now_utc = Utc::now();
 
+        // SAFETY: `DYNAMIC_TIME_ZONE_INFORMATION` is a plain-old-data C struct valid when zeroed and populated by `EnumDynamicTimeZoneInformation`.
         unsafe {
             let mut idx = 0u32;
             loop {
@@ -1306,6 +1323,7 @@ impl HwBackend for LiveHwBackend {
         ];
 
         let mut out = Vec::with_capacity(defs.len());
+        // SAFETY: Passes static `KNOWNFOLDERID` GUID references to `SHGetKnownFolderPath` and immediately frees returned `PWSTR`s with `CoTaskMemFree`.
         unsafe {
             for &(name, csidl, guid, env_var) in defs {
                 let resolved = if let Ok(pw) = SHGetKnownFolderPath(guid, KNOWN_FOLDER_FLAG(0), None) {
@@ -1355,6 +1373,7 @@ impl HwBackend for LiveHwBackend {
                 "[dry-run] would execute '{action}' on service '{service_name}'"
             ));
         }
+        // SAFETY: Opens SCM and target service handles, dispatches requested control/config operation, and closes both `SC_HANDLE`s on all exit paths.
         unsafe {
             let scm = OpenSCManagerW(None, None, SC_MANAGER_CONNECT).map_err(|_| Sys2RustError::PermissionDenied {
                 operation: "OpenSCManagerW",
@@ -1420,6 +1439,7 @@ impl HwBackend for LiveHwBackend {
         if dry_run {
             return Ok(format!("[dry-run] would {verb} PnP device '{instance_id}'"));
         }
+        // SAFETY: Enumerates PnP devices via `SetupDiGetClassDevsW`, applies initialized `SP_PROPCHANGE_PARAMS` to matching device, and destroys `hdev`.
         unsafe {
             let hdev = SetupDiGetClassDevsW(None, None, None, DIGCF_ALLCLASSES)
                 .map_err(|e| map_win32_error("SetupDiGetClassDevsW", e))?;
@@ -1477,6 +1497,7 @@ impl HwBackend for LiveHwBackend {
             return Ok(format!("[dry-run] would {action} scheduled task '{task_path}'"));
         }
         let _com = ComGuard::init();
+        // SAFETY: COM is initialized via `_com`; invokes `ITaskService` / `IRegisteredTask` methods with valid `BSTR` and `VARIANT` parameters.
         unsafe {
             let service: ITaskService =
                 CoCreateInstance(&TaskScheduler, None, CLSCTX_ALL).map_err(|e| Sys2RustError::SourceUnavailable {

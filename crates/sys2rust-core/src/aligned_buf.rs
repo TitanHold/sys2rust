@@ -391,40 +391,50 @@ mod tests {
 
         // Write via as_mut
         {
+            // SAFETY: `SamplePair` is plain-old-data (`u32`, `u64`) valid when zero-initialized.
             let first = unsafe { buf.as_mut::<SamplePair>() }.expect("first fits");
             first.a = 0x1122_3344;
             first.b = 0x5566_7788_99AA_BBCC;
         }
+        // SAFETY: `buf` starts with an initialized `SamplePair`.
         let read_back = unsafe { buf.as_ref::<SamplePair>() }.expect("read back");
         assert_eq!(read_back.a, 0x1122_3344);
         assert_eq!(read_back.b, 0x5566_7788_99AA_BBCC);
 
         // Slice bounds checks: 2 fits, 3 fails, overflow fails, unaligned offset fails
+        // SAFETY: `buf` holds two zero-initialized `SamplePair` elements.
         assert_eq!(unsafe { buf.as_slice::<SamplePair>(2) }.unwrap().len(), 2);
+        // SAFETY: Out-of-bounds count returns `None` before forming a slice.
         assert!(unsafe { buf.as_slice::<SamplePair>(3) }.is_none());
+        // SAFETY: Overflowing count returns `None` before forming a slice.
         assert!(unsafe { buf.as_slice::<SamplePair>(usize::MAX) }.is_none());
+        // SAFETY: Unaligned offset returns `None` before forming a slice.
         assert!(unsafe { buf.as_slice_at::<SamplePair>(4, 1) }.is_none());
+        // SAFETY: Overflowing offset returns `None` before forming a slice.
         assert!(unsafe { buf.as_slice_at::<SamplePair>(usize::MAX - 2, 1) }.is_none());
 
         // Valid-bytes truncation rejects out-of-range reads
+        // SAFETY: Truncated `valid_bytes` returns `None` before dereferencing.
         assert!(unsafe { buf.as_ref_with_len::<SamplePair>(size_of::<SamplePair>() - 1) }.is_none());
+        // SAFETY: Truncated `valid_bytes` returns `None` before forming a 2-element slice.
         assert!(unsafe { buf.as_slice_at_with_len::<SamplePair>(0, 2, size_of::<SamplePair>()) }.is_none());
-        assert_eq!(
-            unsafe { buf.as_slice_at_with_len::<SamplePair>(0, 1, size_of::<SamplePair>()) }
-                .unwrap()
-                .len(),
-            1
-        );
+        // SAFETY: First `SamplePair` fits within `size_of::<SamplePair>()` initialized bytes.
+        let one_slice = unsafe { buf.as_slice_at_with_len::<SamplePair>(0, 1, size_of::<SamplePair>()) };
+        assert_eq!(one_slice.unwrap().len(), 1);
 
         // Over-aligned type (> 8) is rejected cleanly
         let big = AlignedBuf::zeroed(64);
+        // SAFETY: Alignment > 8 is rejected with `None` before dereferencing.
         assert!(unsafe { big.as_ref::<OverAligned>() }.is_none());
+        // SAFETY: Alignment > 8 is rejected with `None` before forming a slice.
         assert!(unsafe { big.as_slice::<OverAligned>(1) }.is_none());
 
         // Zero-length count returns empty slice
         let empty = AlignedBuf::zeroed(0);
         assert!(empty.is_empty());
+        // SAFETY: Zero-element slice is always valid for any `T` with `align_of::<T>() <= 8`.
         assert_eq!(unsafe { empty.as_slice::<u64>(0) }.unwrap().len(), 0);
+        // SAFETY: Empty buffer returns `None` before dereferencing.
         assert!(unsafe { empty.as_ref::<u64>() }.is_none());
     }
 
@@ -478,8 +488,11 @@ mod tests {
         assert_eq!(u16_buf.read_utf16_nul(0), Some(vec![b'O' as u16, b'K' as u16, 0]));
         #[allow(unsafe_code)]
         {
+            // SAFETY: `align_of::<u32>() > 2` is rejected with `None` before dereferencing.
             assert!(unsafe { u16_buf.as_ref::<u32>() }.is_none());
+            // SAFETY: `u16_buf` owns 5 initialized `u16` elements (10 bytes).
             assert_eq!(unsafe { u16_buf.as_slice::<u16>(5) }.unwrap().len(), 5);
+            // SAFETY: Out-of-bounds count 6 returns `None` before forming a slice.
             assert!(unsafe { u16_buf.as_slice::<u16>(6) }.is_none());
         }
     }

@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use sys2rust_core::{AlignedBuf, Sys2RustConfig, Sys2RustError, Sys2RustResult};
@@ -8,7 +8,7 @@ use winreg::RegKey;
 use winreg::enums::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
 
 use windows::Management::Deployment::PackageManager;
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, MAX_PATH, POINT, WPARAM};
 use windows::Win32::Security::WinTrust::{
     WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CHOICE_FILE,
     WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE, WinVerifyTrust,
@@ -21,6 +21,7 @@ use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
 };
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CreateProcessW, OpenProcess, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_VM_OPERATION,
     PROCESS_VM_READ, STARTUPINFOW,
@@ -38,9 +39,9 @@ use crate::backend::{
 };
 use crate::parsers::{
     StartupHive, decode_startup_approved, encode_startup_approved, extract_exe_from_cmdline, parse_desktop_icons_ini,
-    parse_tray_notify_stream, resolve_desktop_profile_path, resolve_startup_run_location, validate_clsid_braced,
-    validate_file_extension, validate_menu_key_targets, validate_openwith_app, validate_privacy_categories,
-    validate_prog_id, validate_registry_segment, validate_url_protocol,
+    parse_tray_notify_stream, parse_uninstall_command, resolve_desktop_profile_path, resolve_startup_run_location,
+    validate_clsid_braced, validate_file_extension, validate_menu_key_targets, validate_openwith_app,
+    validate_privacy_categories, validate_prog_id, validate_registry_segment, validate_url_protocol,
 };
 
 pub struct LiveWin32ShellBackend {
@@ -62,6 +63,20 @@ fn wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+fn system32_directory() -> PathBuf {
+    let mut buf = [0u16; MAX_PATH as usize];
+    // SAFETY: `buf` is a writable stack UTF-16 slice passed to `GetSystemDirectoryW`.
+    let copied = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if copied > 0 && copied < buf.len() {
+        PathBuf::from(String::from_utf16_lossy(&buf[..copied]))
+    } else {
+        let windir = std::env::var("SystemRoot")
+            .or_else(|_| std::env::var("WINDIR"))
+            .unwrap_or_else(|_| r"C:\Windows".to_string());
+        PathBuf::from(windir).join("System32")
+    }
+}
+
 fn query_file_ver(path: &str) -> (String, String, String, String, String, String) {
     if path.is_empty() || !Path::new(path).exists() {
         return (
@@ -74,6 +89,7 @@ fn query_file_ver(path: &str) -> (String, String, String, String, String, String
         );
     }
     let wide = wide_z(path);
+    // SAFETY: Queries PE version resource size and reads into 8-byte aligned `AlignedBuf`, then copies verified interior UTF-16 strings via `read_u16_from_ptr`.
     unsafe {
         let mut h = 0u32;
         let sz = GetFileVersionInfoSizeW(PCWSTR(wide.as_ptr()), Some(&mut h));
@@ -127,6 +143,7 @@ fn verify_authenticode_status(path: &str, company_hint: &str) -> String {
         return String::new();
     }
     let wide = wide_z(path);
+    // SAFETY: `file_info` and `wt_data` are initialized on this stack frame with exact `cbStruct`, `wide` outlives `WinVerifyTrust`, and `WTD_STATEACTION_CLOSE` frees WinTrust state immediately.
     unsafe {
         let mut file_info = WINTRUST_FILE_INFO {
             cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
@@ -163,6 +180,7 @@ fn verify_authenticode_status(path: &str, company_hint: &str) -> String {
 }
 
 fn find_desktop_listview() -> Option<HWND> {
+    // SAFETY: Queries Explorer `Progman`/`WorkerW` -> `SHELLDLL_DefView` -> `SysListView32` window handles using NUL-terminated UTF-16 class strings and synchronous `EnumWindows`.
     unsafe {
         let progman_w = wide_z("Progman");
         let defview_w = wide_z("SHELLDLL_DefView");
@@ -181,7 +199,9 @@ fn find_desktop_listview() -> Option<HWND> {
             listview_w: Vec<u16>,
         }
 
+        // SAFETY: Win32 `WNDENUMPROC` callback invoked synchronously by `EnumWindows` with `lparam` pointing to stack `WorkerSearch`.
         unsafe extern "system" fn enum_workerw_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            // SAFETY: `lparam.0` points to `search` on `find_desktop_listview`'s stack frame and `cls` is a 64-u16 stack buffer.
             unsafe {
                 let state = &mut *(lparam.0 as *mut WorkerSearch);
                 let mut cls = [0u16; 64];
@@ -318,6 +338,7 @@ impl ShellBackend for LiveWin32ShellBackend {
 
     fn list_msi(&self) -> Sys2RustResult<Vec<MsiPackageItem>> {
         let mut out = Vec::new();
+        // SAFETY: `code_buf` is a 39-u16 GUID buffer as required by `MsiEnumProductsExW`, and `MsiGetProductInfoExW` writes bounded UTF-16 strings into 512-u16 `buf`.
         unsafe {
             let mut idx = 0u32;
             loop {
@@ -765,6 +786,7 @@ impl ShellBackend for LiveWin32ShellBackend {
     fn list_desktop_icons(&self) -> Sys2RustResult<Vec<DesktopIconItem>> {
         // Strictly NO cross-process memory write: uses VirtualAllocEx + LVM_GETITEMPOSITION + ReadProcessMemory!
         let mut out = Vec::new();
+        // SAFETY: Allocates a `size_of::<POINT>()` read-write buffer in Explorer via `VirtualAllocEx`, reads back `POINT` via `ReadProcessMemory`, frees with `VirtualFreeEx`, and closes `h_proc`.
         unsafe {
             let Some(listview) = find_desktop_listview() else {
                 return Ok(out);
@@ -1087,11 +1109,16 @@ impl ShellBackend for LiveWin32ShellBackend {
                 "installed program '{display_name}' has empty uninstall command"
             )));
         }
+        let parsed = parse_uninstall_command(&cmd, &system32_directory())?;
         if dry_run {
-            return Ok(format!("[dry-run] would execute uninstaller: {cmd}"));
+            return Ok(format!("[dry-run] would execute uninstaller: {}", parsed.command_line));
         }
 
-        let mut cmd_w = wide_z(&cmd);
+        let app_w = wide_z(&parsed.application);
+        let mut cmd_w = wide_z(&parsed.command_line);
+        // SAFETY: Passes explicit NUL-terminated `lpApplicationName` (`app_w`) to prevent `CreateProcessW` unquoted-path
+        // whitespace hijacking (`C:\Program.exe`), paired with mutable NUL-terminated `cmd_w`, initialized `STARTUPINFOW`,
+        // and immediate `CloseHandle` on `pi.hThread` and `pi.hProcess`.
         unsafe {
             let mut si: STARTUPINFOW = std::mem::zeroed();
             si.cb = size_of::<STARTUPINFOW>() as u32;
@@ -1102,7 +1129,7 @@ impl ShellBackend for LiveWin32ShellBackend {
                 PROCESS_CREATION_FLAGS(0)
             };
             if let Err(e) = CreateProcessW(
-                None,
+                PCWSTR(app_w.as_ptr()),
                 Some(PWSTR(cmd_w.as_mut_ptr())),
                 None,
                 None,
@@ -1468,6 +1495,7 @@ impl ShellBackend for LiveWin32ShellBackend {
 
         // Zero cross-process memory write — LVM_SETITEMPOSITION packs (x, y) directly into LPARAM!
         let mut applied = 0usize;
+        // SAFETY: Sends `LVM_GETITEMCOUNT` and `LVM_SETITEMPOSITION` with value-packed `LPARAM` coordinates (no pointer dereference).
         unsafe {
             let item_count = SendMessageW(listview, LVM_GETITEMCOUNT, Some(WPARAM(0)), Some(LPARAM(0)))
                 .0
@@ -1514,6 +1542,7 @@ impl ShellBackend for LiveWin32ShellBackend {
 
         // Zero cross-process memory write — LVM_SETITEMPOSITION packs (x, y) directly into LPARAM!
         let mut applied = 0usize;
+        // SAFETY: Sends `LVM_GETITEMCOUNT` and `LVM_SETITEMPOSITION` with value-packed `LPARAM` coordinates (no pointer dereference).
         unsafe {
             let item_count = SendMessageW(listview, LVM_GETITEMCOUNT, Some(WPARAM(0)), Some(LPARAM(0)))
                 .0
