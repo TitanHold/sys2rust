@@ -137,6 +137,7 @@ fn filetime_to_u64(ft: FILETIME) -> u64 {
 fn query_process_image_path(handle: HANDLE) -> String {
     let mut buf = [0u16; 1024];
     let mut len = buf.len() as u32;
+    // SAFETY: `handle` is an open process handle and `buf` is a writable 1024-u16 stack array matching `len`.
     unsafe {
         if QueryFullProcessImageNameW(handle, PROCESS_NAME_FORMAT(0), PWSTR(buf.as_mut_ptr()), &mut len).is_ok() {
             String::from_utf16_lossy(&buf[..len as usize])
@@ -147,6 +148,7 @@ fn query_process_image_path(handle: HANDLE) -> String {
 }
 
 fn query_process_cmdline(handle: HANDLE) -> String {
+    // SAFETY: Queries `ProcessCommandLineInformation` into an 8-byte aligned `AlignedBuf` and validates interior `UNICODE_STRING.Buffer` bounds via `offset_of_ptr_within`.
     unsafe {
         let mut needed = 0u32;
         let _ = NtQueryInformationProcess(
@@ -192,6 +194,7 @@ fn query_process_cmdline(handle: HANDLE) -> String {
 }
 
 fn query_process_user_and_il(handle: HANDLE) -> (String, String) {
+    // SAFETY: Opens `handle`'s token read-only, queries `TokenUser` and `TokenIntegrityLevel` into `AlignedBuf`, validates SID pointers, and closes `tok`.
     unsafe {
         let mut tok = HANDLE::default();
         if OpenProcessToken(handle, TOKEN_QUERY, &mut tok).is_err() {
@@ -274,6 +277,7 @@ fn query_process_user_and_il(handle: HANDLE) -> (String, String) {
 
 fn process_name_map() -> BTreeMap<u32, (String, u32, u32)> {
     let mut map = BTreeMap::new();
+    // SAFETY: Enumerates Toolhelp32 process snapshot with `PROCESSENTRY32W.dwSize` initialized and closes `snap`.
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
             return map;
@@ -299,6 +303,7 @@ fn query_file_version_strings(path: &str) -> (String, String, String) {
         return (String::new(), String::new(), String::new());
     }
     let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: Reads PE version info into 8-byte aligned `AlignedBuf` and validates interior `VerQueryValueW` pointers via `read_u16_from_ptr`.
     unsafe {
         let mut handle = 0u32;
         let sz = GetFileVersionInfoSizeW(windows::core::PCWSTR(wide.as_ptr()), Some(&mut handle));
@@ -362,6 +367,7 @@ fn query_file_version_strings(path: &str) -> (String, String, String) {
 }
 
 fn query_object_type_name(dup: HANDLE) -> String {
+    // SAFETY: Queries `ObjectTypeInformation` on duplicated handle `dup` into `AlignedBuf` and validates interior `UNICODE_STRING` bounds.
     unsafe {
         let mut buf = AlignedBuf::zeroed(512);
         let mut ret = 0u32;
@@ -396,6 +402,7 @@ struct OwnedHandleGuard(HANDLE);
 impl Drop for OwnedHandleGuard {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
+            // SAFETY: `self.0` is an owned duplicated Win32 handle closed once on drop.
             unsafe {
                 let _ = CloseHandle(self.0);
             }
@@ -406,6 +413,7 @@ impl Drop for OwnedHandleGuard {
 fn query_object_name_sync(dup_raw: usize) -> Option<String> {
     let _guard = OwnedHandleGuard(HANDLE(dup_raw as *mut c_void));
     let dup = _guard.0;
+    // SAFETY: `dup` is an owned duplicated handle managed by `_guard`; `NtQueryObject` writes into `AlignedBuf` with checked `UNICODE_STRING` offset.
     unsafe {
         let mut buf = AlignedBuf::zeroed(2048);
         let mut ret = 0u32;
@@ -490,12 +498,14 @@ fn read_tdh_string_at(buf: &AlignedBuf, offset: u32, valid_len: usize) -> String
     wchar_slice_to_string(&wide)
 }
 
+// SAFETY: Caller must pass a valid `EVENT_RECORD` reference provided synchronously by ETW `ProcessTrace`.
 unsafe fn extract_tdh_event(
     rec: &EVENT_RECORD,
     event_id: u16,
     pid: u32,
     timestamp: DateTime<Utc>,
 ) -> Option<TdhDecodedEvent> {
+    // SAFETY: Queries TDH schema size first, reads `TRACE_EVENT_INFO` into `AlignedBuf`, and bounds-checks every property offset and size.
     unsafe {
         let mut info_sz = 0u32;
         let st = TdhGetEventInformation(rec, None, None, &mut info_sz);
@@ -595,14 +605,17 @@ unsafe fn extract_tdh_event(
     }
 }
 
+// SAFETY: ETW `PEVENT_RECORD_CALLBACK` invoked synchronously during `ProcessTrace` while `EtwSessionSink` is alive.
 unsafe extern "system" fn etw_record_callback(record: *mut EVENT_RECORD) {
     if record.is_null() {
         return;
     }
+    // SAFETY: `record` was checked non-null and is valid for the duration of the ETW callback.
     let rec = unsafe { &*record };
     if rec.UserContext.is_null() {
         return;
     }
+    // SAFETY: `rec.UserContext` was set to `sink_ptr` (`*mut EtwSessionSink`) which outlives `ProcessTrace` and `worker.join()`.
     let sink = unsafe { &*(rec.UserContext.cast::<EtwSessionSink>()) };
     let pid = rec.EventHeader.ProcessId;
     let event_id = rec.EventHeader.EventDescriptor.Id;
@@ -613,6 +626,7 @@ unsafe extern "system" fn etw_record_callback(record: *mut EVENT_RECORD) {
         Utc::now()
     };
     let data = if !rec.UserData.is_null() && rec.UserDataLength > 0 {
+        // SAFETY: `rec.UserData` is non-null and valid for `rec.UserDataLength` bytes during this callback.
         unsafe { std::slice::from_raw_parts(rec.UserData.cast::<u8>(), usize::from(rec.UserDataLength)) }.to_vec()
     } else {
         Vec::new()
@@ -643,7 +657,9 @@ unsafe extern "system" fn etw_record_callback(record: *mut EVENT_RECORD) {
             user_data: data,
         });
     }
-    if let Some(decoded) = unsafe { extract_tdh_event(rec, event_id, pid, timestamp) }
+    // SAFETY: `rec` is a live `EVENT_RECORD` reference supplied by ETW.
+    let maybe_decoded = unsafe { extract_tdh_event(rec, event_id, pid, timestamp) };
+    if let Some(decoded) = maybe_decoded
         && let Ok(mut guard) = sink.tdh_events.lock()
         && guard.len() < 8192
     {
@@ -654,6 +670,7 @@ unsafe extern "system" fn etw_record_callback(record: *mut EVENT_RECORD) {
 fn init_etw_properties(buf: &mut AlignedBuf) -> Option<*mut EVENT_TRACE_PROPERTIES> {
     buf.zero_fill();
     let total_bytes = buf.capacity_bytes() as u32;
+    // SAFETY: `EVENT_TRACE_PROPERTIES` is a plain-old-data C struct valid when all-zero initialized inside `AlignedBuf`.
     let props = unsafe { buf.as_mut::<EVENT_TRACE_PROPERTIES>()? };
     props.Wnode.BufferSize = total_bytes;
     props.Wnode.Flags = 0x0002_0000; // WNODE_FLAG_TRACED_GUID
@@ -674,6 +691,7 @@ fn run_etw_capture(
     let mut stop_buf = AlignedBuf::zeroed(prop_size);
     let mut prop_buf = AlignedBuf::zeroed(prop_size);
 
+    // SAFETY: Manages ETW trace lifecycle (`StartTraceW` -> `EnableTraceEx2` -> `OpenTraceW` -> `ProcessTrace` -> `ControlTraceW(STOP)` -> `CloseTrace`), joins the consumer thread before reclaiming `Box::from_raw(sink_ptr)`, and frees `sink_ptr` on every early error path.
     unsafe {
         // Ensure stale session with same name is stopped first using a separate buffer so
         // ControlTraceW(STOP) never corrupts the properties passed to StartTraceW.
@@ -943,6 +961,7 @@ impl ProcBackend for LiveProcBackend {
             let mut priv_bytes = 0u64;
             let mut cpu_ms = 0u64;
 
+            // SAFETY: Queries session ID, opens process with read-only rights, inspects memory/CPU counters into initialized stack structs, and closes `h`.
             unsafe {
                 let _ = windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(pid, &mut session_id);
                 if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, false, pid)
@@ -994,6 +1013,7 @@ impl ProcBackend for LiveProcBackend {
         let filter = self.effective_pid(pid_filter);
         let pmap = process_name_map();
         let mut out = Vec::new();
+        // SAFETY: Enumerates Toolhelp32 thread snapshot with `THREADENTRY32.dwSize` initialized, queries thread start address and times via stack buffers, and closes all handles.
         unsafe {
             let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) else {
                 return Err(Sys2RustError::SourceUnavailable {
@@ -1084,6 +1104,7 @@ impl ProcBackend for LiveProcBackend {
             if filter.is_some_and(|f| f != pid) {
                 continue;
             }
+            // SAFETY: Enumerates loaded modules for `pid` via Toolhelp32 with `MODULEENTRY32W.dwSize` initialized and closes `snap`.
             unsafe {
                 let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) else {
                     continue;
@@ -1146,6 +1167,7 @@ impl ProcBackend for LiveProcBackend {
             .unwrap_or_else(|| format!("PID {filter}"));
 
         let mut out = Vec::new();
+        // SAFETY: Queries `SystemExtendedHandleInformation` into dynamically resized `AlignedBuf`, bounds-checks handle table entries, skips blocking named pipes, and closes duplicated/process handles.
         unsafe {
             let mut cap = 128 * 1024usize;
             let mut buf = AlignedBuf::zeroed(cap);
@@ -1286,6 +1308,7 @@ impl ProcBackend for LiveProcBackend {
     fn list_heap_blocks(&self, pid_filter: Option<u32>) -> Sys2RustResult<Vec<HeapBlockEntry>> {
         let pid = self.effective_pid(pid_filter).unwrap_or_else(std::process::id);
         let mut out = Vec::new();
+        // SAFETY: Enumerates Toolhelp32 heap lists/entries with initialized `dwSize`, reads at most 32 bytes via `ReadProcessMemory`, and closes handles.
         unsafe {
             let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPHEAPLIST, pid) else {
                 return Err(Sys2RustError::PermissionDenied {
@@ -1368,6 +1391,7 @@ impl ProcBackend for LiveProcBackend {
             if filter.is_some_and(|f| f != pid) || pid == 0 {
                 continue;
             }
+            // SAFETY: Opens `pid` with `PROCESS_QUERY_LIMITED_INFORMATION`, reads GDI/USER handle counts, and closes `h`.
             unsafe {
                 let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
                     continue;
@@ -1400,7 +1424,9 @@ impl ProcBackend for LiveProcBackend {
         struct EnumCtx {
             hung: Vec<(HWND, u32, u32, String)>,
         }
+        // SAFETY: Win32 `WNDENUMPROC` callback invoked synchronously by `EnumWindows` with `lparam` pointing to `ctx`.
         unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            // SAFETY: `lparam.0` points to `ctx` on `detect_hung_windows`'s stack frame and `title` is a 256-u16 stack array.
             unsafe {
                 if IsHungAppWindow(hwnd).as_bool() {
                     let mut pid = 0u32;
@@ -1416,19 +1442,25 @@ impl ProcBackend for LiveProcBackend {
         }
 
         let mut ctx = EnumCtx { hung: Vec::new() };
+        // SAFETY: `ctx` outlives the synchronous `EnumWindows` enumeration.
         unsafe {
             let _ = EnumWindows(Some(enum_cb), LPARAM((&raw mut ctx) as isize));
         }
         let pmap = process_name_map();
         let mut out = Vec::new();
 
+        // SAFETY: DbgHelp `PFUNCTION_TABLE_ACCESS_ROUTINE64` trampoline forwarding to `SymFunctionTableAccess64`.
         unsafe extern "system" fn sym_table_access(h: HANDLE, addr: u64) -> *mut c_void {
+            // SAFETY: `h` and `addr` are supplied by `StackWalk64` after `SymInitialize`.
             unsafe { SymFunctionTableAccess64(h, addr) }
         }
+        // SAFETY: DbgHelp `PGET_MODULE_BASE_ROUTINE64` trampoline forwarding to `SymGetModuleBase64`.
         unsafe extern "system" fn sym_module_base(h: HANDLE, addr: u64) -> u64 {
+            // SAFETY: `h` and `addr` are supplied by `StackWalk64` after `SymInitialize`.
             unsafe { SymGetModuleBase64(h, addr) }
         }
 
+        // SAFETY: Queries Wait Chain Traversal (WCT) and bounded `StackWalk64` frames on hung threads, closing all thread/process/WCT handles.
         unsafe {
             let raw_wct = OpenThreadWaitChainSession(
                 windows::Win32::System::Diagnostics::Debug::OPEN_THREAD_WAIT_CHAIN_SESSION_FLAGS(0),
@@ -1546,6 +1578,7 @@ impl ProcBackend for LiveProcBackend {
     fn list_memory_regions(&self, pid_filter: Option<u32>) -> Sys2RustResult<Vec<MemoryRegionEntry>> {
         let pid = self.effective_pid(pid_filter).unwrap_or_else(std::process::id);
         let mut out = Vec::new();
+        // SAFETY: Walks committed virtual memory regions via `VirtualQueryEx` and `GetMappedFileNameW` using stack buffers, then closes `h`.
         unsafe {
             let Ok(h) = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) else {
                 return Err(Sys2RustError::PermissionDenied {
@@ -1621,6 +1654,7 @@ impl ProcBackend for LiveProcBackend {
             .map(|v| v.0.clone())
             .unwrap_or_else(|| format!("PID {pid}"));
 
+        // SAFETY: Queries remote PEB address via `NtQueryInformationProcess`, reads bounded `RTL_USER_PROCESS_PARAMETERS` and environment block via `ReadProcessMemory`, and closes `h`.
         unsafe {
             let Ok(h) = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) else {
                 return Err(Sys2RustError::PermissionDenied {
@@ -1746,6 +1780,7 @@ impl ProcBackend for LiveProcBackend {
                 "[dry-run] would call TerminateProcess on PID {pid} (exit_code={exit_code})"
             ));
         }
+        // SAFETY: Opens `pid` with `PROCESS_TERMINATE`, calls `TerminateProcess`, and closes `h`.
         unsafe {
             let h = OpenProcess(PROCESS_TERMINATE, false, pid).map_err(|_| Sys2RustError::PermissionDenied {
                 operation: "OpenProcess(PROCESS_TERMINATE)",
@@ -1768,6 +1803,7 @@ impl ProcBackend for LiveProcBackend {
         if dry_run {
             return Ok(format!("[dry-run] would call {op} on TID {tid}"));
         }
+        // SAFETY: Opens `tid` with `THREAD_SUSPEND_RESUME`, calls `SuspendThread` or `ResumeThread`, and closes `ht`.
         unsafe {
             let ht = OpenThread(THREAD_SUSPEND_RESUME, false, tid).map_err(|_| Sys2RustError::PermissionDenied {
                 operation: "OpenThread(THREAD_SUSPEND_RESUME)",
@@ -1793,6 +1829,7 @@ impl ProcBackend for LiveProcBackend {
                 "[dry-run] would close handle {handle:#x} in PID {pid} via DUPLICATE_CLOSE_SOURCE"
             ));
         }
+        // SAFETY: Opens `pid` with `PROCESS_DUP_HANDLE`, closes remote handle via `DuplicateHandle(DUPLICATE_CLOSE_SOURCE)`, and closes local handles.
         unsafe {
             let h_proc =
                 OpenProcess(windows::Win32::System::Threading::PROCESS_DUP_HANDLE, false, pid).map_err(|_| {
@@ -1845,12 +1882,14 @@ impl ProcBackend for LiveProcBackend {
         struct DebugAttachGuard(u32);
         impl Drop for DebugAttachGuard {
             fn drop(&mut self) {
+                // SAFETY: Detaches the active debugger session attached by `DebugActiveProcess(self.0)` on this thread.
                 unsafe {
                     let _ = DebugActiveProcessStop(self.0);
                 }
             }
         }
 
+        // SAFETY: Attaches non-terminating debugger (`DebugSetProcessKillOnExit(false)`) with RAII `DebugAttachGuard`, drains bounded `DEBUG_EVENT`s, closes event file handles, and detaches cleanly.
         unsafe {
             DebugActiveProcess(pid).map_err(|_| Sys2RustError::PermissionDenied {
                 operation: "DebugActiveProcess",

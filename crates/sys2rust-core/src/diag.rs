@@ -38,6 +38,8 @@ pub fn check_elevation() -> ElevationStatus {
         privileges: Vec::new(),
     };
 
+    // SAFETY: Queries current process token read-only via `OpenProcessToken(TOKEN_QUERY)` and `GetTokenInformation`
+    // into 8-byte aligned `AlignedBuf` / stack structs, and closes `token` with `CloseHandle` before returning.
     unsafe {
         let mut token = HANDLE::default();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
@@ -134,6 +136,8 @@ pub fn enable_se_debug_privilege() -> bool {
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
+    // SAFETY: Opens current process token with `TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY`, resolves `SE_DEBUG_NAME` LUID,
+    // adjusts single privilege via stack `TOKEN_PRIVILEGES`, and closes `token` with `CloseHandle`.
     unsafe {
         let mut token = HANDLE::default();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token).is_err() {
