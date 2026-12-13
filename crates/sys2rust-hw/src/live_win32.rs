@@ -11,14 +11,14 @@ use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
 
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_DEVNODE_STATUS_FLAGS, CM_Get_DevNode_Status, CM_PROB, CR_SUCCESS, DICS_DISABLE, DICS_ENABLE, DICS_FLAG_GLOBAL,
-    DIF_PROPERTYCHANGE, DIGCF_ALLCLASSES, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_CLASSINSTALL_HEADER,
+    DIF_PROPERTYCHANGE, DIGCF_ALLCLASSES, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO, SP_CLASSINSTALL_HEADER,
     SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SP_PROPCHANGE_PARAMS, SPDRP_CLASS,
     SPDRP_DEVICEDESC, SPDRP_FRIENDLYNAME, SPDRP_HARDWAREID, SPDRP_MFG, SPDRP_SERVICE, SetupDiCallClassInstaller,
     SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
     SetupDiGetDeviceInstanceIdW, SetupDiGetDeviceInterfaceDetailW, SetupDiGetDeviceRegistryPropertyW,
     SetupDiSetClassInstallParamsW,
 };
-use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_ITEMS, GENERIC_READ, GetLastError};
+use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_ITEMS, GENERIC_READ, GetLastError, HANDLE};
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, MFT_CATEGORY_AUDIO_DECODER, MFT_CATEGORY_AUDIO_ENCODER, MFT_CATEGORY_VIDEO_DECODER,
     MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ALL, MFT_FRIENDLY_NAME_Attribute, MFTEnum2,
@@ -42,10 +42,10 @@ use windows::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 use windows::Win32::System::Services::{
     ChangeServiceConfigW, CloseServiceHandle, ControlService, ENUM_SERVICE_STATUS_PROCESSW, ENUM_SERVICE_TYPE,
     EnumServicesStatusExW, OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfigW,
-    SC_ENUM_PROCESS_INFO, SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_AUTO_START, SERVICE_CHANGE_CONFIG,
-    SERVICE_CONTROL_CONTINUE, SERVICE_CONTROL_PAUSE, SERVICE_CONTROL_STOP, SERVICE_DEMAND_START, SERVICE_DISABLED,
-    SERVICE_DRIVER, SERVICE_ERROR, SERVICE_NO_CHANGE, SERVICE_PAUSE_CONTINUE, SERVICE_QUERY_CONFIG, SERVICE_START,
-    SERVICE_STATE_ALL, SERVICE_STATUS, SERVICE_STOP, SERVICE_WIN32, StartServiceW,
+    SC_ENUM_PROCESS_INFO, SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_AUTO_START,
+    SERVICE_CHANGE_CONFIG, SERVICE_CONTROL_CONTINUE, SERVICE_CONTROL_PAUSE, SERVICE_CONTROL_STOP, SERVICE_DEMAND_START,
+    SERVICE_DISABLED, SERVICE_DRIVER, SERVICE_ERROR, SERVICE_NO_CHANGE, SERVICE_PAUSE_CONTINUE, SERVICE_QUERY_CONFIG,
+    SERVICE_START, SERVICE_STATE_ALL, SERVICE_STATUS, SERVICE_STOP, SERVICE_WIN32, StartServiceW,
 };
 use windows::Win32::System::SystemInformation::{
     EnumSystemFirmwareTables, FIRMWARE_TABLE_PROVIDER, GetSystemFirmwareTable,
@@ -149,6 +149,45 @@ impl Drop for MftActivateGuard {
     }
 }
 
+struct ScHandleGuard(SC_HANDLE);
+
+impl Drop for ScHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` is an owned non-invalid SCM or service handle closed once on drop.
+            unsafe {
+                let _ = CloseServiceHandle(self.0);
+            }
+        }
+    }
+}
+
+struct DevInfoGuard(HDEVINFO);
+
+impl Drop for DevInfoGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` is an owned non-invalid device info set handle destroyed once on drop.
+            unsafe {
+                let _ = SetupDiDestroyDeviceInfoList(self.0);
+            }
+        }
+    }
+}
+
+struct OwnedHandleGuard(HANDLE);
+
+impl Drop for OwnedHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` is an owned non-invalid Win32 handle closed once on drop.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 fn query_driver_version_info(path: &str) -> (String, String, String) {
     if path.is_empty() || !Path::new(path).exists() {
         return (String::new(), String::new(), String::new());
@@ -231,16 +270,18 @@ fn map_reg_io_error(operation: &'static str, err: std::io::Error) -> Sys2RustErr
 }
 
 fn list_drivers_via_scm(windir: &str) -> Sys2RustResult<Vec<DriverEntry>> {
-    // SAFETY: Enumerates kernel driver services via SCM into 8-byte aligned `AlignedBuf`, bounds-checks `returned`, and closes all `SC_HANDLE`s.
+    // SAFETY: Enumerates kernel driver services via SCM into 8-byte aligned `AlignedBuf`, bounds-checks `returned`, and closes all `SC_HANDLE`s on drop.
     unsafe {
-        let scm = OpenSCManagerW(None, None, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE)
-            .map_err(|e| map_win32_error("OpenSCManagerW", e))?;
+        let scm = ScHandleGuard(
+            OpenSCManagerW(None, None, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE)
+                .map_err(|e| map_win32_error("OpenSCManagerW", e))?,
+        );
 
         let mut bytes_needed = 0u32;
         let mut returned = 0u32;
         let mut resume = 0u32;
         let _ = EnumServicesStatusExW(
-            scm,
+            scm.0,
             SC_ENUM_PROCESS_INFO,
             SERVICE_DRIVER,
             SERVICE_STATE_ALL,
@@ -252,7 +293,7 @@ fn list_drivers_via_scm(windir: &str) -> Sys2RustResult<Vec<DriverEntry>> {
         );
         let mut buf = AlignedBuf::zeroed(bytes_needed.max(4096) as usize);
         let res = EnumServicesStatusExW(
-            scm,
+            scm.0,
             SC_ENUM_PROCESS_INFO,
             SERVICE_DRIVER,
             SERVICE_STATE_ALL,
@@ -263,7 +304,6 @@ fn list_drivers_via_scm(windir: &str) -> Sys2RustResult<Vec<DriverEntry>> {
             None,
         );
         if res.is_err() {
-            let _ = CloseServiceHandle(scm);
             return Err(Sys2RustError::SourceUnavailable {
                 source_name: "EnumServicesStatusExW(SERVICE_DRIVER)",
                 detail: "Driver service enumeration failed".to_string(),
@@ -281,14 +321,15 @@ fn list_drivers_via_scm(windir: &str) -> Sys2RustResult<Vec<DriverEntry>> {
             let svc_name = pwstr_to_string(item.lpServiceName);
             let mut raw_bin = String::new();
             let svc_w = wide_z(&svc_name);
-            if let Ok(hs) = OpenServiceW(scm, PCWSTR(svc_w.as_ptr()), SERVICE_QUERY_CONFIG) {
+            if let Ok(hs_raw) = OpenServiceW(scm.0, PCWSTR(svc_w.as_ptr()), SERVICE_QUERY_CONFIG) {
+                let hs = ScHandleGuard(hs_raw);
                 let mut needed = 0u32;
-                let _ = QueryServiceConfigW(hs, None, 0, &mut needed);
+                let _ = QueryServiceConfigW(hs.0, None, 0, &mut needed);
                 if needed as usize >= size_of::<QUERY_SERVICE_CONFIGW>() {
                     let mut cbuf = AlignedBuf::zeroed(needed as usize);
                     let mut out_needed = 0u32;
                     if QueryServiceConfigW(
-                        hs,
+                        hs.0,
                         Some(cbuf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>()),
                         needed,
                         &mut out_needed,
@@ -299,7 +340,6 @@ fn list_drivers_via_scm(windir: &str) -> Sys2RustResult<Vec<DriverEntry>> {
                         raw_bin = pwstr_to_string(qc.lpBinaryPathName);
                     }
                 }
-                let _ = CloseServiceHandle(hs);
             }
 
             let mut path = normalize_driver_path(&raw_bin, windir);
@@ -346,7 +386,6 @@ fn list_drivers_via_scm(windir: &str) -> Sys2RustResult<Vec<DriverEntry>> {
             });
         }
 
-        let _ = CloseServiceHandle(scm);
         Ok(out)
     }
 }
@@ -392,21 +431,23 @@ fn variant_to_string(v: &VARIANT) -> String {
 
 impl HwBackend for LiveHwBackend {
     fn list_services(&self) -> Sys2RustResult<Vec<ServiceEntry>> {
-        // SAFETY: Enumerates Win32 services via SCM into 8-byte aligned `AlignedBuf`, bounds-checks `returned`, and closes all `SC_HANDLE`s.
+        // SAFETY: Enumerates Win32 services via SCM into 8-byte aligned `AlignedBuf`, bounds-checks `returned`, and closes all `SC_HANDLE`s on drop.
         unsafe {
-            let scm = OpenSCManagerW(None, None, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE).map_err(|_| {
-                Sys2RustError::PermissionDenied {
-                    operation: "OpenSCManagerW",
-                    detail: "Failed to open Service Control Manager".to_string(),
-                    hint: "Check SCM permissions".to_string(),
-                }
-            })?;
+            let scm = ScHandleGuard(
+                OpenSCManagerW(None, None, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE).map_err(|_| {
+                    Sys2RustError::PermissionDenied {
+                        operation: "OpenSCManagerW",
+                        detail: "Failed to open Service Control Manager".to_string(),
+                        hint: "Check SCM permissions".to_string(),
+                    }
+                })?,
+            );
 
             let mut bytes_needed = 0u32;
             let mut returned = 0u32;
             let mut resume = 0u32;
             let _ = EnumServicesStatusExW(
-                scm,
+                scm.0,
                 SC_ENUM_PROCESS_INFO,
                 SERVICE_WIN32,
                 SERVICE_STATE_ALL,
@@ -418,7 +459,7 @@ impl HwBackend for LiveHwBackend {
             );
             let mut buf = AlignedBuf::zeroed(bytes_needed.max(4096) as usize);
             let res = EnumServicesStatusExW(
-                scm,
+                scm.0,
                 SC_ENUM_PROCESS_INFO,
                 SERVICE_WIN32,
                 SERVICE_STATE_ALL,
@@ -429,7 +470,6 @@ impl HwBackend for LiveHwBackend {
                 None,
             );
             if res.is_err() {
-                let _ = CloseServiceHandle(scm);
                 return Err(Sys2RustError::SourceUnavailable {
                     source_name: "EnumServicesStatusExW",
                     detail: "Service enumeration failed".to_string(),
@@ -461,14 +501,15 @@ impl HwBackend for LiveHwBackend {
                 let mut binary_path = String::new();
                 let mut account = String::new();
                 let name_w = wide_z(&name);
-                if let Ok(hs) = OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_QUERY_CONFIG) {
+                if let Ok(hs_raw) = OpenServiceW(scm.0, PCWSTR(name_w.as_ptr()), SERVICE_QUERY_CONFIG) {
+                    let hs = ScHandleGuard(hs_raw);
                     let mut needed = 0u32;
-                    let _ = QueryServiceConfigW(hs, None, 0, &mut needed);
+                    let _ = QueryServiceConfigW(hs.0, None, 0, &mut needed);
                     if needed as usize >= size_of::<QUERY_SERVICE_CONFIGW>() {
                         let mut cbuf = AlignedBuf::zeroed(needed as usize);
                         let mut out_needed = 0u32;
                         if QueryServiceConfigW(
-                            hs,
+                            hs.0,
                             Some(cbuf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>()),
                             needed,
                             &mut out_needed,
@@ -489,7 +530,6 @@ impl HwBackend for LiveHwBackend {
                             account = pwstr_to_string(qc.lpServiceStartName);
                         }
                     }
-                    let _ = CloseServiceHandle(hs);
                 }
 
                 out.push(ServiceEntry {
@@ -507,7 +547,6 @@ impl HwBackend for LiveHwBackend {
                 });
             }
 
-            let _ = CloseServiceHandle(scm);
             Ok(out)
         }
     }
@@ -574,20 +613,22 @@ impl HwBackend for LiveHwBackend {
     }
 
     fn list_devices(&self) -> Sys2RustResult<Vec<DeviceEntry>> {
-        // SAFETY: Opens PnP device info list via `SetupDiGetClassDevsW`, initializes `SP_DEVINFO_DATA.cbSize`, reads bounded properties, and destroys `hdev` before returning.
+        // SAFETY: Opens PnP device info list via `SetupDiGetClassDevsW`, initializes `SP_DEVINFO_DATA.cbSize`, reads bounded properties, and destroys `hdev` on drop.
         unsafe {
-            let Ok(hdev) = SetupDiGetClassDevsW(None, None, None, DIGCF_ALLCLASSES) else {
+            let Ok(hdev_raw) = SetupDiGetClassDevsW(None, None, None, DIGCF_ALLCLASSES) else {
                 return Err(Sys2RustError::SourceUnavailable {
                     source_name: "SetupDiGetClassDevsW",
                     detail: "Failed to open PnP device info set".to_string(),
                 });
             };
+            let hdev = DevInfoGuard(hdev_raw);
             let get_prop = |dev_info: &SP_DEVINFO_DATA,
                             prop: windows::Win32::Devices::DeviceAndDriverInstallation::SETUP_DI_REGISTRY_PROPERTY|
              -> String {
                 let mut buf = [0u8; 1024];
                 let mut req = 0u32;
-                if SetupDiGetDeviceRegistryPropertyW(hdev, dev_info, prop, None, Some(&mut buf), Some(&mut req)).is_ok()
+                if SetupDiGetDeviceRegistryPropertyW(hdev.0, dev_info, prop, None, Some(&mut buf), Some(&mut req))
+                    .is_ok()
                 {
                     decode_utf16le_nul(&buf[..req.min(buf.len() as u32) as usize])
                 } else {
@@ -602,7 +643,7 @@ impl HwBackend for LiveHwBackend {
                     cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
                     ..zeroed()
                 };
-                if SetupDiEnumDeviceInfo(hdev, idx, &mut dev_info).is_err() {
+                if SetupDiEnumDeviceInfo(hdev.0, idx, &mut dev_info).is_err() {
                     break;
                 }
                 idx += 1;
@@ -618,7 +659,7 @@ impl HwBackend for LiveHwBackend {
                 let mut inst_buf = [0u16; 512];
                 let mut req = 0u32;
                 let instance_id =
-                    if SetupDiGetDeviceInstanceIdW(hdev, &dev_info, Some(&mut inst_buf), Some(&mut req)).is_ok() {
+                    if SetupDiGetDeviceInstanceIdW(hdev.0, &dev_info, Some(&mut inst_buf), Some(&mut req)).is_ok() {
                         wchar_to_string(&inst_buf)
                     } else {
                         String::new()
@@ -654,7 +695,6 @@ impl HwBackend for LiveHwBackend {
                 });
             }
 
-            let _ = SetupDiDestroyDeviceInfoList(hdev);
             Ok(out)
         }
     }
@@ -891,9 +931,9 @@ impl HwBackend for LiveHwBackend {
     }
 
     fn list_batteries(&self) -> Sys2RustResult<Vec<BatteryEntry>> {
-        // SAFETY: Enumerates `GUID_DEVICE_BATTERY` interfaces via `SetupDi*` with aligned `AlignedBuf`, issues typed `IOCTL_BATTERY_*` calls, and closes all handles.
+        // SAFETY: Enumerates `GUID_DEVICE_BATTERY` interfaces via `SetupDi*` with aligned `AlignedBuf`, issues typed `IOCTL_BATTERY_*` calls, and closes all handles on drop.
         unsafe {
-            let Ok(hdev) = SetupDiGetClassDevsW(
+            let Ok(hdev_raw) = SetupDiGetClassDevsW(
                 Some(&GUID_DEVICE_BATTERY),
                 None,
                 None,
@@ -904,6 +944,7 @@ impl HwBackend for LiveHwBackend {
                     detail: "SetupDiGetClassDevsW(GUID_DEVICE_BATTERY) failed".to_string(),
                 });
             };
+            let hdev = DevInfoGuard(hdev_raw);
 
             let mut batteries = Vec::new();
             let mut idx = 0u32;
@@ -912,7 +953,7 @@ impl HwBackend for LiveHwBackend {
                     cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
                     ..zeroed()
                 };
-                if SetupDiEnumDeviceInterfaces(hdev, None, &GUID_DEVICE_BATTERY, idx, &mut if_data).is_err() {
+                if SetupDiEnumDeviceInterfaces(hdev.0, None, &GUID_DEVICE_BATTERY, idx, &mut if_data).is_err() {
                     if GetLastError() == ERROR_NO_MORE_ITEMS {
                         break;
                     }
@@ -921,7 +962,7 @@ impl HwBackend for LiveHwBackend {
                 idx += 1;
 
                 let mut req_size = 0u32;
-                let _ = SetupDiGetDeviceInterfaceDetailW(hdev, &if_data, None, 0, Some(&mut req_size), None);
+                let _ = SetupDiGetDeviceInterfaceDetailW(hdev.0, &if_data, None, 0, Some(&mut req_size), None);
                 if (req_size as usize) < size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() {
                     continue;
                 }
@@ -931,7 +972,7 @@ impl HwBackend for LiveHwBackend {
                         continue;
                     };
                     detail.cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
-                    if SetupDiGetDeviceInterfaceDetailW(hdev, &if_data, Some(detail), req_size, None, None).is_err() {
+                    if SetupDiGetDeviceInterfaceDetailW(hdev.0, &if_data, Some(detail), req_size, None, None).is_err() {
                         continue;
                     }
                 }
@@ -939,7 +980,7 @@ impl HwBackend for LiveHwBackend {
                 let Some(dev_path_w) = detail_buf.read_utf16_nul(dev_path_off) else {
                     continue;
                 };
-                let Ok(h_bat) = CreateFileW(
+                let Ok(h_bat_raw) = CreateFileW(
                     PCWSTR(dev_path_w.as_ptr()),
                     GENERIC_READ.0,
                     FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -950,12 +991,13 @@ impl HwBackend for LiveHwBackend {
                 ) else {
                     continue;
                 };
+                let h_bat = OwnedHandleGuard(h_bat_raw);
 
                 let mut tag = 0u32;
                 let wait = 0u32;
                 let mut bytes_ret = 0u32;
                 if DeviceIoControl(
-                    h_bat,
+                    h_bat.0,
                     IOCTL_BATTERY_QUERY_TAG,
                     Some((&raw const wait).cast()),
                     4,
@@ -974,7 +1016,7 @@ impl HwBackend for LiveHwBackend {
                     };
                     let mut bi: BATTERY_INFORMATION = zeroed();
                     let _ = DeviceIoControl(
-                        h_bat,
+                        h_bat.0,
                         IOCTL_BATTERY_QUERY_INFORMATION,
                         Some((&raw const bqi).cast()),
                         size_of::<BATTERY_QUERY_INFORMATION>() as u32,
@@ -993,7 +1035,7 @@ impl HwBackend for LiveHwBackend {
                     };
                     let mut bs: BATTERY_STATUS = zeroed();
                     let _ = DeviceIoControl(
-                        h_bat,
+                        h_bat.0,
                         IOCTL_BATTERY_QUERY_STATUS,
                         Some((&raw const bqs).cast()),
                         size_of::<windows::Win32::System::Power::BATTERY_WAIT_STATUS>() as u32,
@@ -1027,9 +1069,7 @@ impl HwBackend for LiveHwBackend {
                         charge_rate_mw: i64::from(bs.Rate),
                     });
                 }
-                let _ = CloseHandle(h_bat);
             }
-            let _ = SetupDiDestroyDeviceInfoList(hdev);
 
             if batteries.is_empty() {
                 return Err(Sys2RustError::HardwareNotFound {
@@ -1373,30 +1413,31 @@ impl HwBackend for LiveHwBackend {
                 "[dry-run] would execute '{action}' on service '{service_name}'"
             ));
         }
-        // SAFETY: Opens SCM and target service handles, dispatches requested control/config operation, and closes both `SC_HANDLE`s on all exit paths.
+        // SAFETY: Opens SCM and target service handles, dispatches requested control/config operation, and closes both `SC_HANDLE`s on drop.
         unsafe {
-            let scm = OpenSCManagerW(None, None, SC_MANAGER_CONNECT).map_err(|_| Sys2RustError::PermissionDenied {
-                operation: "OpenSCManagerW",
-                detail: "Cannot connect to SCM".to_string(),
-                hint: "Run elevated as Administrator".to_string(),
-            })?;
+            let scm = ScHandleGuard(OpenSCManagerW(None, None, SC_MANAGER_CONNECT).map_err(|_| {
+                Sys2RustError::PermissionDenied {
+                    operation: "OpenSCManagerW",
+                    detail: "Cannot connect to SCM".to_string(),
+                    hint: "Run elevated as Administrator".to_string(),
+                }
+            })?);
             let access = SERVICE_START | SERVICE_STOP | SERVICE_PAUSE_CONTINUE | SERVICE_CHANGE_CONFIG;
             let name_w = wide_z(service_name);
-            let hs = OpenServiceW(scm, PCWSTR(name_w.as_ptr()), access).map_err(|_| {
-                let _ = CloseServiceHandle(scm);
+            let hs = ScHandleGuard(OpenServiceW(scm.0, PCWSTR(name_w.as_ptr()), access).map_err(|_| {
                 Sys2RustError::PermissionDenied {
                     operation: "OpenServiceW",
                     detail: format!("Cannot open service '{service_name}' for control"),
                     hint: "Run elevated as Administrator".to_string(),
                 }
-            })?;
+            })?);
 
             let mut status = SERVICE_STATUS::default();
             let res = match action {
-                "start" => StartServiceW(hs, None),
-                "stop" => ControlService(hs, SERVICE_CONTROL_STOP, &mut status),
-                "pause" => ControlService(hs, SERVICE_CONTROL_PAUSE, &mut status),
-                "resume" => ControlService(hs, SERVICE_CONTROL_CONTINUE, &mut status),
+                "start" => StartServiceW(hs.0, None),
+                "stop" => ControlService(hs.0, SERVICE_CONTROL_STOP, &mut status),
+                "pause" => ControlService(hs.0, SERVICE_CONTROL_PAUSE, &mut status),
+                "resume" => ControlService(hs.0, SERVICE_CONTROL_CONTINUE, &mut status),
                 "set_startup" => {
                     let st = match startup_type.unwrap_or("Manual") {
                         "Auto" => SERVICE_AUTO_START,
@@ -1404,7 +1445,7 @@ impl HwBackend for LiveHwBackend {
                         _ => SERVICE_DEMAND_START,
                     };
                     ChangeServiceConfigW(
-                        hs,
+                        hs.0,
                         ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE),
                         st,
                         SERVICE_ERROR(SERVICE_NO_CHANGE),
@@ -1418,13 +1459,9 @@ impl HwBackend for LiveHwBackend {
                     )
                 }
                 other => {
-                    let _ = CloseServiceHandle(hs);
-                    let _ = CloseServiceHandle(scm);
                     return Err(Sys2RustError::InvalidArgument(format!("unknown action '{other}'")));
                 }
             };
-            let _ = CloseServiceHandle(hs);
-            let _ = CloseServiceHandle(scm);
             res.map_err(|e| Sys2RustError::OsError {
                 api: "ServiceControl",
                 code: e.code().0 as u32,
@@ -1439,25 +1476,26 @@ impl HwBackend for LiveHwBackend {
         if dry_run {
             return Ok(format!("[dry-run] would {verb} PnP device '{instance_id}'"));
         }
-        // SAFETY: Enumerates PnP devices via `SetupDiGetClassDevsW`, applies initialized `SP_PROPCHANGE_PARAMS` to matching device, and destroys `hdev`.
+        // SAFETY: Enumerates PnP devices via `SetupDiGetClassDevsW`, applies initialized `SP_PROPCHANGE_PARAMS` to matching device, and destroys `hdev` on drop.
         unsafe {
-            let hdev = SetupDiGetClassDevsW(None, None, None, DIGCF_ALLCLASSES)
-                .map_err(|e| map_win32_error("SetupDiGetClassDevsW", e))?;
+            let hdev = DevInfoGuard(
+                SetupDiGetClassDevsW(None, None, None, DIGCF_ALLCLASSES)
+                    .map_err(|e| map_win32_error("SetupDiGetClassDevsW", e))?,
+            );
             let mut idx = 0u32;
             let mut found = false;
-            let mut op_result: Sys2RustResult<()> = Ok(());
             loop {
                 let mut dev_info = SP_DEVINFO_DATA {
                     cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
                     ..zeroed()
                 };
-                if SetupDiEnumDeviceInfo(hdev, idx, &mut dev_info).is_err() {
+                if SetupDiEnumDeviceInfo(hdev.0, idx, &mut dev_info).is_err() {
                     break;
                 }
                 idx += 1;
                 let mut ibuf = [0u16; 512];
                 let mut req = 0u32;
-                if SetupDiGetDeviceInstanceIdW(hdev, &dev_info, Some(&mut ibuf), Some(&mut req)).is_ok()
+                if SetupDiGetDeviceInstanceIdW(hdev.0, &dev_info, Some(&mut ibuf), Some(&mut req)).is_ok()
                     && wchar_to_string(&ibuf).eq_ignore_ascii_case(instance_id)
                 {
                     let params = SP_PROPCHANGE_PARAMS {
@@ -1469,22 +1507,19 @@ impl HwBackend for LiveHwBackend {
                         Scope: DICS_FLAG_GLOBAL,
                         HwProfile: 0,
                     };
-                    if let Err(e) = SetupDiSetClassInstallParamsW(
-                        hdev,
+                    SetupDiSetClassInstallParamsW(
+                        hdev.0,
                         Some(&dev_info),
                         Some((&raw const params).cast()),
                         size_of::<SP_PROPCHANGE_PARAMS>() as u32,
-                    ) {
-                        op_result = Err(map_win32_error("SetupDiSetClassInstallParamsW", e));
-                    } else if let Err(e) = SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, hdev, Some(&dev_info)) {
-                        op_result = Err(map_win32_error("SetupDiCallClassInstaller", e));
-                    }
+                    )
+                    .map_err(|e| map_win32_error("SetupDiSetClassInstallParamsW", e))?;
+                    SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, hdev.0, Some(&dev_info))
+                        .map_err(|e| map_win32_error("SetupDiCallClassInstaller", e))?;
                     found = true;
                     break;
                 }
             }
-            let _ = SetupDiDestroyDeviceInfoList(hdev);
-            op_result?;
             if !found {
                 return Err(Sys2RustError::NotFound(format!("device '{instance_id}'")));
             }

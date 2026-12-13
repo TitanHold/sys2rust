@@ -73,3 +73,6 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"

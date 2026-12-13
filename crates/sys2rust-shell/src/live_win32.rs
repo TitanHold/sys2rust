@@ -8,7 +8,10 @@ use winreg::RegKey;
 use winreg::enums::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
 
 use windows::Management::Deployment::PackageManager;
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, MAX_PATH, POINT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_SUCCESS, ERROR_TIMEOUT, GetLastError, HANDLE, HWND, LPARAM, MAX_PATH, POINT, SetLastError,
+    WPARAM,
+};
 use windows::Win32::Security::WinTrust::{
     WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CHOICE_FILE,
     WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE, WinVerifyTrust,
@@ -28,7 +31,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Controls::{LVM_GETITEMCOUNT, LVM_GETITEMPOSITION, LVM_SETITEMPOSITION};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetWindowThreadProcessId, SendMessageW,
+    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetWindowThreadProcessId, SMTO_ABORTIFHUNG,
+    SendMessageTimeoutW,
 };
 use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR};
 
@@ -51,6 +55,72 @@ pub struct LiveWin32ShellBackend {
 impl LiveWin32ShellBackend {
     pub fn new(cfg: Sys2RustConfig) -> Self {
         Self { _cfg: cfg }
+    }
+}
+
+struct OwnedHandleGuard(HANDLE);
+
+impl Drop for OwnedHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` is an owned non-invalid Win32 handle closed once on drop.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+struct OwnedRemoteAlloc {
+    process: HANDLE,
+    addr: *mut c_void,
+}
+
+impl OwnedRemoteAlloc {
+    /// Disarms automatic `VirtualFreeEx` on drop.
+    ///
+    /// Called when `SendMessageTimeoutW` times out (`ERROR_TIMEOUT`) so a hung
+    /// target Explorer thread cannot later dereference freed remote memory.
+    fn disarm(&mut self) {
+        self.addr = std::ptr::null_mut();
+    }
+}
+
+impl Drop for OwnedRemoteAlloc {
+    fn drop(&mut self) {
+        if !self.addr.is_null() {
+            // SAFETY: `self.addr` was allocated in `self.process` via `VirtualAllocEx` and has not been disarmed.
+            unsafe {
+                let _ = VirtualFreeEx(self.process, self.addr, 0, MEM_RELEASE);
+            }
+        }
+    }
+}
+
+const DESKTOP_SEND_TIMEOUT_MS: u32 = 2000;
+
+fn send_desktop_message_timeout(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Result<usize, bool> {
+    // SAFETY: Clears thread-local Win32 error code before `SendMessageTimeoutW` so timeout is distinguished reliably.
+    unsafe { SetLastError(ERROR_SUCCESS) };
+    let mut msg_res = 0usize;
+    // SAFETY: `hwnd` is a target desktop `SysListView32` handle and `msg_res` points to a local `usize`.
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            msg,
+            wparam,
+            lparam,
+            SMTO_ABORTIFHUNG,
+            DESKTOP_SEND_TIMEOUT_MS,
+            Some(&mut msg_res),
+        )
+    };
+    if ok.0 != 0 {
+        Ok(msg_res)
+    } else {
+        // SAFETY: Reads thread-local Win32 error immediately after `SendMessageTimeoutW` returned 0.
+        let err = unsafe { GetLastError() };
+        Err(err == ERROR_TIMEOUT || err == ERROR_SUCCESS)
     }
 }
 
@@ -786,66 +856,78 @@ impl ShellBackend for LiveWin32ShellBackend {
     fn list_desktop_icons(&self) -> Sys2RustResult<Vec<DesktopIconItem>> {
         // Strictly NO cross-process memory write: uses VirtualAllocEx + LVM_GETITEMPOSITION + ReadProcessMemory!
         let mut out = Vec::new();
-        // SAFETY: Allocates a `size_of::<POINT>()` read-write buffer in Explorer via `VirtualAllocEx`, reads back `POINT` via `ReadProcessMemory`, frees with `VirtualFreeEx`, and closes `h_proc`.
+        // SAFETY: Allocates a `size_of::<POINT>()` read-write buffer in Explorer via `VirtualAllocEx`, queries positions via `SendMessageTimeoutW`, reads back `POINT` via `ReadProcessMemory`, and frees/closes via RAII guards (disarming `VirtualFreeEx` on timeout).
         unsafe {
             let Some(listview) = find_desktop_listview() else {
                 return Ok(out);
             };
 
-            let count = SendMessageW(listview, LVM_GETITEMCOUNT, Some(WPARAM(0)), Some(LPARAM(0)))
-                .0
-                .max(0) as usize;
+            let count = match send_desktop_message_timeout(listview, LVM_GETITEMCOUNT, WPARAM(0), LPARAM(0)) {
+                Ok(n) => (n as isize).max(0) as usize,
+                Err(_) => 0,
+            };
             let mut pid = 0u32;
             GetWindowThreadProcessId(listview, Some(&mut pid));
             if pid == 0 || count == 0 {
                 return Ok(out);
             }
 
-            let Ok(h_proc) = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ, false, pid) else {
+            let Ok(h_proc_raw) = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ, false, pid) else {
                 return Ok(out);
             };
+            let h_proc = OwnedHandleGuard(h_proc_raw);
             let remote_pt = VirtualAllocEx(
-                h_proc,
+                h_proc.0,
                 None,
                 size_of::<POINT>(),
                 MEM_COMMIT | MEM_RESERVE,
                 PAGE_READWRITE,
             );
             if !remote_pt.is_null() {
+                let mut remote_alloc = OwnedRemoteAlloc {
+                    process: h_proc.0,
+                    addr: remote_pt,
+                };
                 let now = Utc::now();
                 for idx in 0..count.min(256) {
-                    let ok = SendMessageW(
+                    match send_desktop_message_timeout(
                         listview,
                         LVM_GETITEMPOSITION,
-                        Some(WPARAM(idx)),
-                        Some(LPARAM(remote_pt as isize)),
-                    );
-                    if ok.0 != 0 {
-                        let mut pt = POINT::default();
-                        let mut read_n = 0usize;
-                        if ReadProcessMemory(
-                            h_proc,
-                            remote_pt,
-                            (&raw mut pt).cast(),
-                            size_of::<POINT>(),
-                            Some(&mut read_n),
-                        )
-                        .is_ok()
-                        {
-                            out.push(DesktopIconItem {
-                                icon_name: format!("DesktopIcon_{idx}"),
-                                x: pt.x,
-                                y: pt.y,
-                                monitor: "Primary".to_string(),
-                                profile_name: "LiveExplorer".to_string(),
-                                saved_at: now,
-                            });
+                        WPARAM(idx),
+                        LPARAM(remote_pt as isize),
+                    ) {
+                        Ok(msg_res) if msg_res != 0 => {
+                            let mut pt = POINT::default();
+                            let mut read_n = 0usize;
+                            if ReadProcessMemory(
+                                h_proc.0,
+                                remote_pt,
+                                (&raw mut pt).cast(),
+                                size_of::<POINT>(),
+                                Some(&mut read_n),
+                            )
+                            .is_ok()
+                            {
+                                out.push(DesktopIconItem {
+                                    icon_name: format!("DesktopIcon_{idx}"),
+                                    x: pt.x,
+                                    y: pt.y,
+                                    monitor: "Primary".to_string(),
+                                    profile_name: "LiveExplorer".to_string(),
+                                    saved_at: now,
+                                });
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(timed_out) => {
+                            if timed_out {
+                                remote_alloc.disarm();
+                            }
+                            break;
                         }
                     }
                 }
-                let _ = VirtualFreeEx(h_proc, remote_pt, 0, MEM_RELEASE);
             }
-            let _ = CloseHandle(h_proc);
         }
         Ok(out)
     }
@@ -1154,9 +1236,9 @@ impl ShellBackend for LiveWin32ShellBackend {
                     message: e.message(),
                 });
             }
+            let _h_process = OwnedHandleGuard(pi.hProcess);
+            let _h_thread = OwnedHandleGuard(pi.hThread);
             let pid = pi.dwProcessId;
-            let _ = CloseHandle(pi.hThread);
-            let _ = CloseHandle(pi.hProcess);
             Ok(format!("launched uninstaller for '{display_name}' (pid={pid})"))
         }
     }
@@ -1494,25 +1576,36 @@ impl ShellBackend for LiveWin32ShellBackend {
         };
 
         // Zero cross-process memory write — LVM_SETITEMPOSITION packs (x, y) directly into LPARAM!
+        let item_count = match send_desktop_message_timeout(listview, LVM_GETITEMCOUNT, WPARAM(0), LPARAM(0)) {
+            Ok(n) => (n as isize).max(0) as usize,
+            Err(true) => {
+                return Err(Sys2RustError::SourceUnavailable {
+                    source_name: "Desktop SysListView32",
+                    detail: "SendMessageTimeoutW(LVM_GETITEMCOUNT) timed out (Explorer hung)".to_string(),
+                });
+            }
+            Err(false) => 0,
+        };
+        let limit = if item_count > 0 {
+            icons.len().min(item_count)
+        } else {
+            icons.len()
+        };
         let mut applied = 0usize;
-        // SAFETY: Sends `LVM_GETITEMCOUNT` and `LVM_SETITEMPOSITION` with value-packed `LPARAM` coordinates (no pointer dereference).
-        unsafe {
-            let item_count = SendMessageW(listview, LVM_GETITEMCOUNT, Some(WPARAM(0)), Some(LPARAM(0)))
-                .0
-                .max(0) as usize;
-            let limit = if item_count > 0 {
-                icons.len().min(item_count)
-            } else {
-                icons.len()
-            };
-            for (idx, icon) in icons.iter().take(limit).enumerate() {
-                let x = (icon.x as i16) as u16 as isize;
-                let y = (icon.y as i16) as u16 as isize;
-                let lparam = (y << 16) | (x & 0xFFFF);
-                let res = SendMessageW(listview, LVM_SETITEMPOSITION, Some(WPARAM(idx)), Some(LPARAM(lparam)));
-                if res.0 != 0 {
-                    applied += 1;
+        for (idx, icon) in icons.iter().take(limit).enumerate() {
+            let x = (icon.x as i16) as u16 as isize;
+            let y = (icon.y as i16) as u16 as isize;
+            let lparam = (y << 16) | (x & 0xFFFF);
+            match send_desktop_message_timeout(listview, LVM_SETITEMPOSITION, WPARAM(idx), LPARAM(lparam)) {
+                Ok(msg_res) if msg_res != 0 => applied += 1,
+                Ok(_) => {}
+                Err(true) => {
+                    return Err(Sys2RustError::SourceUnavailable {
+                        source_name: "Desktop SysListView32",
+                        detail: "SendMessageTimeoutW(LVM_SETITEMPOSITION) timed out (Explorer hung)".to_string(),
+                    });
                 }
+                Err(false) => break,
             }
         }
         Ok(format!(
@@ -1541,25 +1634,36 @@ impl ShellBackend for LiveWin32ShellBackend {
         };
 
         // Zero cross-process memory write — LVM_SETITEMPOSITION packs (x, y) directly into LPARAM!
+        let item_count = match send_desktop_message_timeout(listview, LVM_GETITEMCOUNT, WPARAM(0), LPARAM(0)) {
+            Ok(n) => (n as isize).max(0) as usize,
+            Err(true) => {
+                return Err(Sys2RustError::SourceUnavailable {
+                    source_name: "Desktop SysListView32",
+                    detail: "SendMessageTimeoutW(LVM_GETITEMCOUNT) timed out (Explorer hung)".to_string(),
+                });
+            }
+            Err(false) => 0,
+        };
+        let limit = if item_count > 0 {
+            icons.len().min(item_count)
+        } else {
+            icons.len()
+        };
         let mut applied = 0usize;
-        // SAFETY: Sends `LVM_GETITEMCOUNT` and `LVM_SETITEMPOSITION` with value-packed `LPARAM` coordinates (no pointer dereference).
-        unsafe {
-            let item_count = SendMessageW(listview, LVM_GETITEMCOUNT, Some(WPARAM(0)), Some(LPARAM(0)))
-                .0
-                .max(0) as usize;
-            let limit = if item_count > 0 {
-                icons.len().min(item_count)
-            } else {
-                icons.len()
-            };
-            for (idx, icon) in icons.iter().take(limit).enumerate() {
-                let x = (icon.x as i16) as u16 as isize;
-                let y = (icon.y as i16) as u16 as isize;
-                let lparam = (y << 16) | (x & 0xFFFF);
-                let res = SendMessageW(listview, LVM_SETITEMPOSITION, Some(WPARAM(idx)), Some(LPARAM(lparam)));
-                if res.0 != 0 {
-                    applied += 1;
+        for (idx, icon) in icons.iter().take(limit).enumerate() {
+            let x = (icon.x as i16) as u16 as isize;
+            let y = (icon.y as i16) as u16 as isize;
+            let lparam = (y << 16) | (x & 0xFFFF);
+            match send_desktop_message_timeout(listview, LVM_SETITEMPOSITION, WPARAM(idx), LPARAM(lparam)) {
+                Ok(msg_res) if msg_res != 0 => applied += 1,
+                Ok(_) => {}
+                Err(true) => {
+                    return Err(Sys2RustError::SourceUnavailable {
+                        source_name: "Desktop SysListView32",
+                        detail: "SendMessageTimeoutW(LVM_SETITEMPOSITION) timed out (Explorer hung)".to_string(),
+                    });
                 }
+                Err(false) => break,
             }
         }
         Ok(format!("applied {applied} of {} desktop icon position(s)", icons.len()))

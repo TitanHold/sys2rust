@@ -16,24 +16,148 @@ build:
   type: cargo
   crate: sys2rust-cli
 
+# All 70 MCP tools (48 read-only TableProviders + 22 policy-gated mutating ActionCommands)
 tools:
-  - name: proc_list
-    description: "Enumerate running Windows processes, command lines, memory counters, CPU time, and integrity levels."
-  - name: proc_threads
-    description: "Inspect threads, start addresses, priorities, states, and wait reasons."
-  - name: proc_activity
-    description: "Aggregate per-file process I/O activity via passive ETW Microsoft-Windows-Kernel-File."
-  - name: hw_services
-    description: "Inspect Windows services, status, startup type, binary path, and account."
+  # Read-only TableProviders (48)
+  - name: hw_battery
+    description: "Inspect smart battery capacities, wear level, voltage, and charge rate via IOCTL_BATTERY"
+  - name: hw_codecs
+    description: "Inspect installed MFT, Drivers32, and SYSTEM.INI audio/video codecs"
+  - name: hw_devices
+    description: "Inspect PnP devices, status, problem codes, hardware IDs, and drivers"
+  - name: hw_drivers
+    description: "Inspect loaded kernel-mode device drivers and base addresses"
   - name: hw_firmware
-    description: "Inspect and decode SMBIOS and ACPI firmware tables with checksum validation."
-  - name: shell_startup
-    description: "Inspect startup items and StartupApproved binary state across Run keys and Startup folders."
-  - name: shell_privacy_audit
-    description: "Read-only audit of shell MRU, RunMRU, TypedPaths, Recent, and temp artifacts."
-  - name: pe_info
-    description: "Inspect PE32/PE32+ headers, version info, Authenticode signature presence, and .NET status in pure Rust."
-  - name: pe_exports
-    description: "Inspect named, ordinal, and forwarded DLL exports in pure Rust."
+    description: "Inspect and decode SMBIOS and ACPI firmware tables with checksum validation"
+  - name: hw_services
+    description: "Inspect Windows services, status, startup type, binary path, and account"
+  - name: hw_special_folders
+    description: "Resolve Windows Known Folders (FOLDERID_*) and CSIDL paths"
+  - name: hw_tasks
+    description: "Inspect Windows Scheduled Tasks via TaskScheduler COM and Task XML parser"
+  - name: hw_timezones
+    description: "Inspect Windows time zones, REG_TZI_FORMAT biases, and DST rules"
+  - name: hw_wmi
+    description: "Execute WQL queries against WMI namespaces with SAFEARRAY & DMTF handling"
   - name: pe_dotnet
-    description: "Inspect ECMA-335 .NET assembly metadata and embedded ManifestResource streams in pure Rust."
+    description: "Inspect ECMA-335 .NET assembly metadata and ManifestResource streams"
+  - name: pe_exports
+    description: "Inspect named, ordinal-only, and forwarded DLL exports in pure Rust"
+  - name: pe_gac
+    description: "Enumerate .NET Global Assembly Cache (GAC) assemblies and versions"
+  - name: pe_icons
+    description: "Inspect and reassemble RT_GROUP_ICON / RT_GROUP_CURSOR payloads"
+  - name: pe_info
+    description: "Inspect PE32/PE32+ headers, version strings, Authenticode signature presence, and compiler hints"
+  - name: pe_resources
+    description: "Inspect embedded .rsrc Win32 resources with MIME detection and SHA-256"
+  - name: proc_activity
+    description: "Aggregate per-file I/O activity via passive ETW Microsoft-Windows-Kernel-File"
+  - name: proc_debug
+    description: "Capture passive debug/module events without DLL injection"
+  - name: proc_dlls
+    description: "Inspect loaded DLL modules across processes with version metadata"
+  - name: proc_env
+    description: "Inspect process PEB RTL_USER_PROCESS_PARAMETERS current directory and environment variables"
+  - name: proc_etw_life
+    description: "Monitor process start/stop and image loads via passive ETW Microsoft-Windows-Kernel-Process"
+  - name: proc_gdi
+    description: "Inspect per-process GDI and USER object handle counters"
+  - name: proc_handles
+    description: "Inspect open kernel handles per process with synchronous pipe deadlock guard"
+  - name: proc_hang
+    description: "Diagnose hung windows using Wait Chain Traversal (WCT) and StackWalk64"
+  - name: proc_heap
+    description: "Inspect process heap blocks and ASCII/hex previews via ToolHelp + ReadProcessMemory"
+  - name: proc_list
+    description: "Enumerate running Windows processes, command lines, memory counters, CPU time, and integrity levels"
+  - name: proc_mem
+    description: "Inspect virtual address space regions via VirtualQueryEx and GetMappedFileNameW"
+  - name: proc_open_files
+    description: "Inspect open file handles across processes with FILE_TYPE_PIPE timeout guard"
+  - name: proc_threads
+    description: "Inspect running Windows threads, start addresses, priorities, states, and wait reasons"
+  - name: shell_appcompat
+    description: "Inspect AppCompatFlags\\Layers compatibility shims per executable"
+  - name: shell_appx
+    description: "Inspect UWP/MSIX Appx packages via WinRT PackageManager & AppxManifest.xml"
+  - name: shell_com
+    description: "Inspect registered COM/OLE DLLs and missing orphan registrations"
+  - name: shell_desktop_icons
+    description: "Inspect desktop SysListView32 icon coordinates via VirtualAllocEx+ReadProcessMemory & icon profile INI"
+  - name: shell_env_vars
+    description: "Inspect User and System environment variables with expanded values"
+  - name: shell_ext_view
+    description: "Inspect per-extension ShellEx handlers such as Thumbnail and Preview providers"
+  - name: shell_filetypes
+    description: "Inspect registered file extensions, ProgIDs, MIME types, icons, and open commands"
+  - name: shell_legacy_uninst
+    description: "Compact installed software uninstaller inventory"
+  - name: shell_menu
+    description: "Inspect static Explorer context menu verbs under HKCR"
+  - name: shell_menu_new
+    description: "Inspect Explorer 'New' submenu ShellNew templates"
+  - name: shell_msi
+    description: "Inspect MSI products via MsiEnumProductsExW / MsiGetProductInfoExW"
+  - name: shell_mui_ver
+    description: "Inspect Shell MuiCache entries enriched with executable VS_VERSION_INFO metadata"
+  - name: shell_openwith
+    description: "Inspect applications registered in the Explorer 'Open With' dialog"
+  - name: shell_privacy_audit
+    description: "Read-only audit of RunMRU, TypedPaths, WordWheelQuery, Recent, and Temp artifacts"
+  - name: shell_shellex
+    description: "Inspect registered Explorer Shell Extensions and Approved/Blocked status"
+  - name: shell_startup
+    description: "Inspect Run keys, StartupApproved binary states, and Startup folders"
+  - name: shell_taskmgr_ext
+    description: "Inspect TrayNotify ROT13 IconStreams/PastIconsStream and Win11 NotifyIconSettings"
+  - name: shell_uninstall
+    description: "Inspect installed programs across HKLM/WOW6432Node/HKCU Uninstall keys"
+  - name: shell_url_proto
+    description: "Inspect custom Windows URI/URL protocol handlers"
+
+  # Mutating ActionCommands (22, policy-gated)
+  - name: hw_codec_control
+    description: "Enable or disable an installed multimedia codec"
+  - name: hw_device_control
+    description: "Enable or disable a PnP device via SetupDiSetClassInstallParamsW(DIF_PROPERTYCHANGE)"
+  - name: hw_service_control
+    description: "Start, stop, pause, resume, or configure startup type of a Windows service"
+  - name: hw_task_control
+    description: "Enable, disable, or run a Windows Scheduled Task"
+  - name: proc_close_handle
+    description: "Close a handle in a target process via DuplicateHandle(DUPLICATE_CLOSE_SOURCE)"
+  - name: proc_debug_attach
+    description: "Attach standard Win32 DebugActiveProcess probe briefly and detach cleanly"
+  - name: proc_terminate
+    description: "Terminate a running Windows process by PID (requires AllowMutating + confirm_destructive=true)"
+  - name: proc_thread_control
+    description: "Suspend or resume a thread by TID via standard Win32 SuspendThread/ResumeThread"
+  - name: shell_appcompat_set
+    description: "Set AppCompatFlags compatibility layers for an executable"
+  - name: shell_com_clean_orphan
+    description: "Remove an orphaned COM DLL registration whose target DLL no longer exists on disk"
+  - name: shell_desktop_icons_restore
+    description: "Restore saved desktop icon coordinates via LVM_SETITEMPOSITION (MAKELPARAM)"
+  - name: shell_env_vars_set
+    description: "Set a User or System environment variable"
+  - name: shell_filetypes_edit
+    description: "Update description for a registered file extension"
+  - name: shell_menu_new_toggle
+    description: "Enable or disable an Explorer 'New' submenu item"
+  - name: shell_menu_toggle
+    description: "Enable or disable an Explorer context menu verb"
+  - name: shell_openwith_toggle
+    description: "Enable or disable an application in Explorer's 'Open With' list"
+  - name: shell_privacy_audit_clean
+    description: "Clean explicitly selected shell privacy categories (requires AllowMutating + confirm_destructive=true)"
+  - name: shell_shellex_toggle
+    description: "Enable or disable an Explorer shell extension by CLSID"
+  - name: shell_startup_delete
+    description: "Delete a Windows startup entry from Run registry key"
+  - name: shell_startup_toggle
+    description: "Enable or disable a Windows startup entry via StartupApproved"
+  - name: shell_uninstall_run
+    description: "Invoke an installed program's uninstaller"
+  - name: shell_url_proto_toggle
+    description: "Enable or disable a custom URL protocol handler"

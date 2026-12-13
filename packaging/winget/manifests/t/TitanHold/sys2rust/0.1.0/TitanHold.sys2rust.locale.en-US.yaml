@@ -1,16 +1,16 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
 
-PackageIdentifier: adpaolucci.sys2rust
+PackageIdentifier: TitanHold.sys2rust
 PackageVersion: 0.1.0
 PackageLocale: en-US
-Publisher: adpaolucci
+Publisher: TitanHold
 PublisherUrl: https://github.com/TitanHold
 PublisherSupportUrl: https://github.com/TitanHold/sys2rust/issues
 PackageName: Sys2Rust
 PackageUrl: https://guap.ca/sys2rust/
 License: Apache-2.0
 LicenseUrl: https://github.com/TitanHold/sys2rust/blob/main/LICENSE
-Copyright: Copyright (c) 2026 adpaolucci
+Copyright: Copyright (c) 2026 TitanHold
 ShortDescription: 48-tool Windows process/ETW, hardware/SMBIOS/ACPI, shell/registry, and pure-Rust PE/.NET inspection suite with dual GUIs, CLI, and MCP server.
 Description: >-
   sys2rust is a 48-tool Windows system, hardware, shell, and PE32/PE32+/.NET inspection suite

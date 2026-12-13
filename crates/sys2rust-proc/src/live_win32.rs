@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
-use std::sync::Mutex;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use sys2rust_core::binary::{
@@ -28,11 +28,10 @@ use windows::Win32::Storage::FileSystem::{
     FILE_TYPE_PIPE, GetFileType, GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
 use windows::Win32::System::Diagnostics::Debug::{
-    CONTEXT, CREATE_PROCESS_DEBUG_EVENT, CloseThreadWaitChainSession, ContinueDebugEvent, DEBUG_EVENT,
-    DebugActiveProcess, DebugActiveProcessStop, DebugSetProcessKillOnExit, EXCEPTION_DEBUG_EVENT, GetThreadContext,
-    GetThreadWaitChain, LOAD_DLL_DEBUG_EVENT, OpenThreadWaitChainSession, ReadProcessMemory, STACKFRAME64, StackWalk64,
-    SymFunctionTableAccess64, SymGetModuleBase64, SymInitialize, WAIT_CHAIN_THREAD_OPTIONS, WAITCHAIN_NODE_INFO,
-    WCT_OBJECT_TYPE, WaitForDebugEventEx,
+    CREATE_PROCESS_DEBUG_EVENT, CloseThreadWaitChainSession, ContinueDebugEvent, DEBUG_EVENT, DebugActiveProcess,
+    DebugActiveProcessStop, DebugSetProcessKillOnExit, EXCEPTION_DEBUG_EVENT, GetThreadWaitChain, LOAD_DLL_DEBUG_EVENT,
+    OpenThreadWaitChainSession, ReadProcessMemory, SymCleanup, SymInitialize, WAIT_CHAIN_THREAD_OPTIONS,
+    WAITCHAIN_NODE_INFO, WCT_OBJECT_TYPE, WaitForDebugEventEx,
 };
 use windows::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, ENABLE_TRACE_PARAMETERS, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
@@ -55,19 +54,20 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::ProcessStatus::{GetMappedFileNameW, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::{
-    GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources, GetProcessTimes, OpenProcess, OpenProcessToken,
-    OpenThread, PROCESS_NAME_FORMAT, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-    PROCESS_VM_READ, QueryFullProcessImageNameW, ResumeThread, SuspendThread, THREAD_GET_CONTEXT,
-    THREAD_QUERY_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME, TerminateProcess,
+    GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetCurrentThreadId, GetGuiResources, GetProcessTimes,
+    OpenProcess, OpenProcessToken, OpenThread, PROCESS_NAME_FORMAT, PROCESS_QUERY_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_READ, QueryFullProcessImageNameW, ResumeThread,
+    SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION,
+    THREAD_SUSPEND_RESUME, TerminateProcess,
 };
 use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow};
 use windows::core::{BOOL, GUID, PWSTR};
 
 use crate::backend::{
     DebugEventEntry, EtwLifecycleEntry, FileActivityEntry, GdiProcessEntry, HandleEntry, HeapBlockEntry,
-    HungWindowEntry, LoadedDllEntry, MemoryRegionEntry, OpenFileEntry, ProcBackend, ProcessEntry, ProcessEnvEntry,
-    RawEtwEvent, ThreadEntry, decode_kernel_file_events, decode_kernel_process_events, parse_peb_environment_block,
-    query_with_timeout,
+    HungWindowEntry, LoadedDllEntry, MAX_STALLED_WORKERS, MemoryRegionEntry, OpenFileEntry, ProcBackend, ProcessEntry,
+    ProcessEnvEntry, RawEtwEvent, ThreadEntry, decode_kernel_file_events, decode_kernel_process_events,
+    parse_peb_environment_block, query_with_timeout,
 };
 
 #[repr(C)]
@@ -108,7 +108,7 @@ struct ProcessBasicInfoRaw {
 
 pub struct LiveProcBackend {
     cfg: Sys2RustConfig,
-    stalled_handle_workers: AtomicUsize,
+    stalled_handle_workers: Arc<AtomicUsize>,
 }
 
 impl LiveProcBackend {
@@ -116,7 +116,7 @@ impl LiveProcBackend {
         let _ = enable_se_debug_privilege();
         Self {
             cfg,
-            stalled_handle_workers: AtomicUsize::new(0),
+            stalled_handle_workers: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -194,20 +194,21 @@ fn query_process_cmdline(handle: HANDLE) -> String {
 }
 
 fn query_process_user_and_il(handle: HANDLE) -> (String, String) {
-    // SAFETY: Opens `handle`'s token read-only, queries `TokenUser` and `TokenIntegrityLevel` into `AlignedBuf`, validates SID pointers, and closes `tok`.
+    // SAFETY: Opens `handle`'s token read-only, queries `TokenUser` and `TokenIntegrityLevel` into `AlignedBuf`, validates SID pointers, and closes `tok` on drop.
     unsafe {
-        let mut tok = HANDLE::default();
-        if OpenProcessToken(handle, TOKEN_QUERY, &mut tok).is_err() {
+        let mut tok_raw = HANDLE::default();
+        if OpenProcessToken(handle, TOKEN_QUERY, &mut tok_raw).is_err() {
             return ("<access denied>".to_string(), "Unknown".to_string());
         }
+        let tok = OwnedHandleGuard(tok_raw);
 
         let mut user_str = String::new();
         let mut len = 0u32;
-        let _ = GetTokenInformation(tok, TokenUser, None, 0, &mut len);
+        let _ = GetTokenInformation(tok.0, TokenUser, None, 0, &mut len);
         if len as usize >= size_of::<TOKEN_USER>() {
             let mut buf = AlignedBuf::zeroed(len as usize);
             let mut ret_len = 0u32;
-            if GetTokenInformation(tok, TokenUser, Some(buf.as_mut_ptr().cast()), len, &mut ret_len).is_ok() {
+            if GetTokenInformation(tok.0, TokenUser, Some(buf.as_mut_ptr().cast()), len, &mut ret_len).is_ok() {
                 let valid_len = (ret_len as usize).min(buf.byte_len());
                 if let Some(tu) = buf.as_ref_with_len::<TOKEN_USER>(valid_len) {
                     let mut name = [0u16; 128];
@@ -236,12 +237,12 @@ fn query_process_user_and_il(handle: HANDLE) -> (String, String) {
 
         let mut il_str = "Unknown".to_string();
         let mut il_len = 0u32;
-        let _ = GetTokenInformation(tok, TokenIntegrityLevel, None, 0, &mut il_len);
+        let _ = GetTokenInformation(tok.0, TokenIntegrityLevel, None, 0, &mut il_len);
         if il_len as usize >= size_of::<windows::Win32::Security::SID_AND_ATTRIBUTES>() {
             let mut buf = AlignedBuf::zeroed(il_len as usize);
             let mut ret_il_len = 0u32;
             if GetTokenInformation(
-                tok,
+                tok.0,
                 TokenIntegrityLevel,
                 Some(buf.as_mut_ptr().cast()),
                 il_len,
@@ -270,30 +271,29 @@ fn query_process_user_and_il(handle: HANDLE) -> (String, String) {
             }
         }
 
-        let _ = CloseHandle(tok);
         (user_str, il_str)
     }
 }
 
 fn process_name_map() -> BTreeMap<u32, (String, u32, u32)> {
     let mut map = BTreeMap::new();
-    // SAFETY: Enumerates Toolhelp32 process snapshot with `PROCESSENTRY32W.dwSize` initialized and closes `snap`.
+    // SAFETY: Enumerates Toolhelp32 process snapshot with `PROCESSENTRY32W.dwSize` initialized and closes `snap` on drop.
     unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+        let Ok(snap_raw) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
             return map;
         };
+        let snap = OwnedHandleGuard(snap_raw);
         let mut pe: PROCESSENTRY32W = zeroed();
         pe.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-        if Process32FirstW(snap, &mut pe).is_ok() {
+        if Process32FirstW(snap.0, &mut pe).is_ok() {
             loop {
                 let name = wchar_slice_to_string(&pe.szExeFile);
                 map.insert(pe.th32ProcessID, (name, pe.th32ParentProcessID, pe.cntThreads));
-                if Process32NextW(snap, &mut pe).is_err() {
+                if Process32NextW(snap.0, &mut pe).is_err() {
                     break;
                 }
             }
         }
-        let _ = CloseHandle(snap);
     }
     map
 }
@@ -399,10 +399,14 @@ fn query_object_type_name(dup: HANDLE) -> String {
 }
 
 struct OwnedHandleGuard(HANDLE);
+
+// SAFETY: Win32 kernel `HANDLE`s are process-wide kernel object references safe to move and close from another thread.
+unsafe impl Send for OwnedHandleGuard {}
+
 impl Drop for OwnedHandleGuard {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
-            // SAFETY: `self.0` is an owned duplicated Win32 handle closed once on drop.
+            // SAFETY: `self.0` is an owned Win32 handle closed once on drop.
             unsafe {
                 let _ = CloseHandle(self.0);
             }
@@ -410,8 +414,66 @@ impl Drop for OwnedHandleGuard {
     }
 }
 
-fn query_object_name_sync(dup_raw: usize) -> Option<String> {
-    let _guard = OwnedHandleGuard(HANDLE(dup_raw as *mut c_void));
+// Win32 WCT session handle (`HWCT`) is `*mut c_void` in `windows` 0.62.
+#[allow(clippy::upper_case_acronyms)]
+type HWCT = *mut c_void;
+
+struct WctSessionGuard(HWCT);
+
+impl Drop for WctSessionGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is an owned non-null WCT session handle opened by `OpenThreadWaitChainSession`.
+            unsafe {
+                CloseThreadWaitChainSession(self.0);
+            }
+        }
+    }
+}
+
+struct SymCleanupGuard(HANDLE);
+
+impl SymCleanupGuard {
+    fn init(hp: HANDLE) -> Option<Self> {
+        // SAFETY: `hp` is an open process handle passed to `SymInitialize`.
+        unsafe { SymInitialize(hp, None, true) }.ok().map(|()| Self(hp))
+    }
+}
+
+impl Drop for SymCleanupGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `SymInitialize(self.0, None, true)` succeeded in `SymCleanupGuard::init` and `self.0` outlives this guard.
+            unsafe {
+                let _ = SymCleanup(self.0);
+            }
+        }
+    }
+}
+
+struct ThreadSuspendGuard(HANDLE);
+
+impl ThreadSuspendGuard {
+    fn suspend(ht: HANDLE) -> Option<Self> {
+        // SAFETY: `ht` is an open thread handle with `THREAD_SUSPEND_RESUME`; `SuspendThread` returns `u32::MAX` (`-1`) on failure.
+        let prev = unsafe { SuspendThread(ht) };
+        if prev == u32::MAX { None } else { Some(Self(ht)) }
+    }
+}
+
+impl Drop for ThreadSuspendGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `SuspendThread` succeeded on `self.0` and `self.0` outlives this guard.
+            unsafe {
+                let _ = ResumeThread(self.0);
+            }
+        }
+    }
+}
+
+fn query_object_name_sync(dup: OwnedHandleGuard) -> Option<String> {
+    let _guard = dup;
     let dup = _guard.0;
     // SAFETY: `dup` is an owned duplicated handle managed by `_guard`; `NtQueryObject` writes into `AlignedBuf` with checked `UNICODE_STRING` offset.
     unsafe {
@@ -961,19 +1023,20 @@ impl ProcBackend for LiveProcBackend {
             let mut priv_bytes = 0u64;
             let mut cpu_ms = 0u64;
 
-            // SAFETY: Queries session ID, opens process with read-only rights, inspects memory/CPU counters into initialized stack structs, and closes `h`.
+            // SAFETY: Queries session ID, opens process with read-only rights, inspects memory/CPU counters into initialized stack structs, and closes `h` on drop.
             unsafe {
                 let _ = windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(pid, &mut session_id);
-                if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, false, pid)
+                if let Ok(h_raw) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, false, pid)
                     .or_else(|_| OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid))
                 {
-                    image_path = query_process_image_path(h);
-                    cmdline = query_process_cmdline(h);
-                    (user, il) = query_process_user_and_il(h);
+                    let h = OwnedHandleGuard(h_raw);
+                    image_path = query_process_image_path(h.0);
+                    cmdline = query_process_cmdline(h.0);
+                    (user, il) = query_process_user_and_il(h.0);
 
                     let mut pmc: PROCESS_MEMORY_COUNTERS = zeroed();
                     pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-                    if GetProcessMemoryInfo(h, &mut pmc, pmc.cb).is_ok() {
+                    if GetProcessMemoryInfo(h.0, &mut pmc, pmc.cb).is_ok() {
                         ws_bytes = pmc.WorkingSetSize as u64;
                         priv_bytes = pmc.PagefileUsage as u64;
                     }
@@ -984,11 +1047,10 @@ impl ProcBackend for LiveProcBackend {
                         FILETIME::default(),
                         FILETIME::default(),
                     );
-                    if GetProcessTimes(h, &mut create_ft, &mut exit_ft, &mut kern_ft, &mut user_ft).is_ok() {
+                    if GetProcessTimes(h.0, &mut create_ft, &mut exit_ft, &mut kern_ft, &mut user_ft).is_ok() {
                         let ticks = filetime_to_u64(kern_ft).saturating_add(filetime_to_u64(user_ft));
                         cpu_ms = ticks / 10_000;
                     }
-                    let _ = CloseHandle(h);
                 }
             }
 
@@ -1013,17 +1075,18 @@ impl ProcBackend for LiveProcBackend {
         let filter = self.effective_pid(pid_filter);
         let pmap = process_name_map();
         let mut out = Vec::new();
-        // SAFETY: Enumerates Toolhelp32 thread snapshot with `THREADENTRY32.dwSize` initialized, queries thread start address and times via stack buffers, and closes all handles.
+        // SAFETY: Enumerates Toolhelp32 thread snapshot with `THREADENTRY32.dwSize` initialized, queries thread start address and times via stack buffers, and closes all handles on drop.
         unsafe {
-            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) else {
+            let Ok(snap_raw) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) else {
                 return Err(Sys2RustError::SourceUnavailable {
                     source_name: "CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD)",
                     detail: "Failed to snapshot system threads".to_string(),
                 });
             };
+            let snap = OwnedHandleGuard(snap_raw);
             let mut te: THREADENTRY32 = zeroed();
             te.dwSize = size_of::<THREADENTRY32>() as u32;
-            if Thread32First(snap, &mut te).is_ok() {
+            if Thread32First(snap.0, &mut te).is_ok() {
                 loop {
                     if filter.is_none_or(|p| p == te.th32OwnerProcessID) {
                         let proc_name = pmap
@@ -1036,13 +1099,14 @@ impl ProcBackend for LiveProcBackend {
                         let mut user_ms = 0u64;
                         let mut kernel_ms = 0u64;
 
-                        if let Ok(ht) = OpenThread(THREAD_QUERY_INFORMATION, false, te.th32ThreadID)
+                        if let Ok(ht_raw) = OpenThread(THREAD_QUERY_INFORMATION, false, te.th32ThreadID)
                             .or_else(|_| OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, te.th32ThreadID))
                         {
+                            let ht = OwnedHandleGuard(ht_raw);
                             let mut ret = 0u32;
                             let mut sa: usize = 0;
                             if NtQueryInformationThread(
-                                ht,
+                                ht.0,
                                 THREADINFOCLASS(9), // ThreadQuerySetWin32StartAddress
                                 (&raw mut sa).cast(),
                                 size_of::<usize>() as u32,
@@ -1054,7 +1118,7 @@ impl ProcBackend for LiveProcBackend {
                             }
                             let mut times = [0u64; 4]; // Create, Exit, Kernel, User
                             if NtQueryInformationThread(
-                                ht,
+                                ht.0,
                                 THREADINFOCLASS(1), // ThreadTimes
                                 times.as_mut_ptr().cast(),
                                 size_of::<[u64; 4]>() as u32,
@@ -1066,7 +1130,6 @@ impl ProcBackend for LiveProcBackend {
                                 kernel_ms = times[2] / 10_000;
                                 user_ms = times[3] / 10_000;
                             }
-                            let _ = CloseHandle(ht);
                         }
 
                         out.push(ThreadEntry {
@@ -1085,12 +1148,11 @@ impl ProcBackend for LiveProcBackend {
                             suspended: false,
                         });
                     }
-                    if Thread32Next(snap, &mut te).is_err() {
+                    if Thread32Next(snap.0, &mut te).is_err() {
                         break;
                     }
                 }
             }
-            let _ = CloseHandle(snap);
         }
         Ok(out)
     }
@@ -1104,14 +1166,15 @@ impl ProcBackend for LiveProcBackend {
             if filter.is_some_and(|f| f != pid) {
                 continue;
             }
-            // SAFETY: Enumerates loaded modules for `pid` via Toolhelp32 with `MODULEENTRY32W.dwSize` initialized and closes `snap`.
+            // SAFETY: Enumerates loaded modules for `pid` via Toolhelp32 with `MODULEENTRY32W.dwSize` initialized and closes `snap` on drop.
             unsafe {
-                let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) else {
+                let Ok(snap_raw) = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) else {
                     continue;
                 };
+                let snap = OwnedHandleGuard(snap_raw);
                 let mut me: MODULEENTRY32W = zeroed();
                 me.dwSize = size_of::<MODULEENTRY32W>() as u32;
-                if Module32FirstW(snap, &mut me).is_ok() {
+                if Module32FirstW(snap.0, &mut me).is_ok() {
                     loop {
                         let dll_path = wchar_slice_to_string(&me.szExePath);
                         let dll_name = wchar_slice_to_string(&me.szModule);
@@ -1137,12 +1200,11 @@ impl ProcBackend for LiveProcBackend {
                         if !entry.1.contains(&proc_name) {
                             entry.1.push(proc_name.clone());
                         }
-                        if Module32NextW(snap, &mut me).is_err() {
+                        if Module32NextW(snap.0, &mut me).is_err() {
                             break;
                         }
                     }
                 }
-                let _ = CloseHandle(snap);
             }
         }
 
@@ -1167,7 +1229,7 @@ impl ProcBackend for LiveProcBackend {
             .unwrap_or_else(|| format!("PID {filter}"));
 
         let mut out = Vec::new();
-        // SAFETY: Queries `SystemExtendedHandleInformation` into dynamically resized `AlignedBuf`, bounds-checks handle table entries, skips blocking named pipes, and closes duplicated/process handles.
+        // SAFETY: Queries `SystemExtendedHandleInformation` into dynamically resized `AlignedBuf`, bounds-checks handle table entries, skips blocking named pipes, and closes duplicated/process handles via `OwnedHandleGuard`.
         unsafe {
             let mut cap = 128 * 1024usize;
             let mut buf = AlignedBuf::zeroed(cap);
@@ -1209,13 +1271,15 @@ impl ProcBackend for LiveProcBackend {
                 .as_slice_at_with_len::<SystemHandleTableEntryInfoEx>(header_size, count, valid_len)
                 .unwrap_or(&[]);
 
-            let Ok(h_proc) = OpenProcess(windows::Win32::System::Threading::PROCESS_DUP_HANDLE, false, filter) else {
+            let Ok(h_proc_raw) = OpenProcess(windows::Win32::System::Threading::PROCESS_DUP_HANDLE, false, filter)
+            else {
                 return Err(Sys2RustError::PermissionDenied {
                     operation: "OpenProcess(PROCESS_DUP_HANDLE)",
                     detail: format!("Cannot inspect handles of PID {filter}"),
                     hint: "Run elevated or target a user-owned process".to_string(),
                 });
             };
+            let h_proc = OwnedHandleGuard(h_proc_raw);
             let me = GetCurrentProcess();
 
             for entry in entries
@@ -1223,12 +1287,24 @@ impl ProcBackend for LiveProcBackend {
                 .filter(|e| e.unique_process_id == filter as usize)
                 .take(512)
             {
-                let mut dup = HANDLE::default();
+                if self.stalled_handle_workers.load(Ordering::Relaxed) >= MAX_STALLED_WORKERS {
+                    out.push(HandleEntry {
+                        pid: filter,
+                        process_name: proc_name.clone(),
+                        handle_value: entry.handle_value as u64,
+                        object_type: format!("TypeIndex({})", entry.object_type_index),
+                        object_name: "<pipe guard active: stalled worker cap reached>".to_string(),
+                        access_mask: entry.granted_access,
+                        handle_count: 1,
+                    });
+                    continue;
+                }
+                let mut dup_raw = HANDLE::default();
                 if DuplicateHandle(
-                    h_proc,
+                    h_proc.0,
                     HANDLE(entry.handle_value as *mut c_void),
                     me,
-                    &mut dup,
+                    &mut dup_raw,
                     0,
                     false,
                     DUPLICATE_SAME_ACCESS,
@@ -1237,16 +1313,16 @@ impl ProcBackend for LiveProcBackend {
                 {
                     continue;
                 }
-                let obj_type = query_object_type_name(dup);
-                let obj_name = if obj_type == "File" && GetFileType(dup) == FILE_TYPE_PIPE {
-                    let _ = CloseHandle(dup);
+                let dup = OwnedHandleGuard(dup_raw);
+                let obj_type = query_object_type_name(dup.0);
+                let obj_name = if obj_type == "File" && GetFileType(dup.0) == FILE_TYPE_PIPE {
+                    drop(dup);
                     r"\Device\NamedPipe\<pipe skipped by deadlock guard>".to_string()
                 } else {
-                    let dup_raw = dup.0 as usize;
                     query_with_timeout(
                         self.cfg.handle_query_timeout_ms,
                         &self.stalled_handle_workers,
-                        move || query_object_name_sync(dup_raw),
+                        move || query_object_name_sync(dup),
                     )
                 };
                 out.push(HandleEntry {
@@ -1259,7 +1335,6 @@ impl ProcBackend for LiveProcBackend {
                     handle_count: 1,
                 });
             }
-            let _ = CloseHandle(h_proc);
         }
 
         Ok(out)
@@ -1308,19 +1383,22 @@ impl ProcBackend for LiveProcBackend {
     fn list_heap_blocks(&self, pid_filter: Option<u32>) -> Sys2RustResult<Vec<HeapBlockEntry>> {
         let pid = self.effective_pid(pid_filter).unwrap_or_else(std::process::id);
         let mut out = Vec::new();
-        // SAFETY: Enumerates Toolhelp32 heap lists/entries with initialized `dwSize`, reads at most 32 bytes via `ReadProcessMemory`, and closes handles.
+        // SAFETY: Enumerates Toolhelp32 heap lists/entries with initialized `dwSize`, reads at most 32 bytes via `ReadProcessMemory`, and closes handles on drop.
         unsafe {
-            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPHEAPLIST, pid) else {
+            let Ok(snap_raw) = CreateToolhelp32Snapshot(TH32CS_SNAPHEAPLIST, pid) else {
                 return Err(Sys2RustError::PermissionDenied {
                     operation: "CreateToolhelp32Snapshot(TH32CS_SNAPHEAPLIST)",
                     detail: format!("Cannot snapshot heaps for PID {pid}"),
                     hint: "Target an accessible process or run elevated".to_string(),
                 });
             };
-            let h_proc = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok();
+            let snap = OwnedHandleGuard(snap_raw);
+            let h_proc = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+                .ok()
+                .map(OwnedHandleGuard);
             let mut hl: HEAPLIST32 = zeroed();
             hl.dwSize = size_of::<HEAPLIST32>();
-            if Heap32ListFirst(snap, &mut hl).is_ok() {
+            if Heap32ListFirst(snap.0, &mut hl).is_ok() {
                 loop {
                     let mut he: HEAPENTRY32 = zeroed();
                     he.dwSize = size_of::<HEAPENTRY32>();
@@ -1331,10 +1409,10 @@ impl ProcBackend for LiveProcBackend {
                             }
                             let mut preview = [0u8; 32];
                             let mut read_len = 0usize;
-                            if let Some(hp) = h_proc {
+                            if let Some(ref hp) = h_proc {
                                 let to_read = he.dwBlockSize.min(preview.len());
                                 if ReadProcessMemory(
-                                    hp,
+                                    hp.0,
                                     he.dwAddress as *const c_void,
                                     preview.as_mut_ptr().cast(),
                                     to_read,
@@ -1370,15 +1448,11 @@ impl ProcBackend for LiveProcBackend {
                             }
                         }
                     }
-                    if out.len() >= self.cfg.max_heap_blocks || Heap32ListNext(snap, &mut hl).is_err() {
+                    if out.len() >= self.cfg.max_heap_blocks || Heap32ListNext(snap.0, &mut hl).is_err() {
                         break;
                     }
                 }
             }
-            if let Some(hp) = h_proc {
-                let _ = CloseHandle(hp);
-            }
-            let _ = CloseHandle(snap);
         }
         Ok(out)
     }
@@ -1391,14 +1465,14 @@ impl ProcBackend for LiveProcBackend {
             if filter.is_some_and(|f| f != pid) || pid == 0 {
                 continue;
             }
-            // SAFETY: Opens `pid` with `PROCESS_QUERY_LIMITED_INFORMATION`, reads GDI/USER handle counts, and closes `h`.
+            // SAFETY: Opens `pid` with `PROCESS_QUERY_LIMITED_INFORMATION`, reads GDI/USER handle counts, and closes `h` on drop.
             unsafe {
-                let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                let Ok(h_raw) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
                     continue;
                 };
-                let all_gdi = GetGuiResources(h, GR_GDIOBJECTS);
-                let user_objects = GetGuiResources(h, GR_USEROBJECTS);
-                let _ = CloseHandle(h);
+                let h = OwnedHandleGuard(h_raw);
+                let all_gdi = GetGuiResources(h.0, GR_GDIOBJECTS);
+                let user_objects = GetGuiResources(h.0, GR_USEROBJECTS);
                 if all_gdi > 0 || user_objects > 0 || filter == Some(pid) {
                     out.push(GdiProcessEntry {
                         pid,
@@ -1449,36 +1523,120 @@ impl ProcBackend for LiveProcBackend {
         let pmap = process_name_map();
         let mut out = Vec::new();
 
-        // SAFETY: DbgHelp `PFUNCTION_TABLE_ACCESS_ROUTINE64` trampoline forwarding to `SymFunctionTableAccess64`.
-        unsafe extern "system" fn sym_table_access(h: HANDLE, addr: u64) -> *mut c_void {
-            // SAFETY: `h` and `addr` are supplied by `StackWalk64` after `SymInitialize`.
-            unsafe { SymFunctionTableAccess64(h, addr) }
-        }
-        // SAFETY: DbgHelp `PGET_MODULE_BASE_ROUTINE64` trampoline forwarding to `SymGetModuleBase64`.
-        unsafe extern "system" fn sym_module_base(h: HANDLE, addr: u64) -> u64 {
-            // SAFETY: `h` and `addr` are supplied by `StackWalk64` after `SymInitialize`.
-            unsafe { SymGetModuleBase64(h, addr) }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "x86"))]
+        fn capture_hung_thread_stack(hp: HANDLE, ht: HANDLE) -> Vec<String> {
+            use windows::Win32::System::Diagnostics::Debug::{
+                AddrModeFlat, CONTEXT, GetThreadContext, STACKFRAME64, StackWalk64, SymFunctionTableAccess64,
+                SymGetModuleBase64,
+            };
+
+            // SAFETY: DbgHelp `PFUNCTION_TABLE_ACCESS_ROUTINE64` trampoline forwarding to `SymFunctionTableAccess64`.
+            unsafe extern "system" fn sym_table_access(h: HANDLE, addr: u64) -> *mut c_void {
+                // SAFETY: `h` and `addr` are supplied by `StackWalk64` after `SymInitialize`.
+                unsafe { SymFunctionTableAccess64(h, addr) }
+            }
+            // SAFETY: DbgHelp `PGET_MODULE_BASE_ROUTINE64` trampoline forwarding to `SymGetModuleBase64`.
+            unsafe extern "system" fn sym_module_base(h: HANDLE, addr: u64) -> u64 {
+                // SAFETY: `h` and `addr` are supplied by `StackWalk64` after `SymInitialize`.
+                unsafe { SymGetModuleBase64(h, addr) }
+            }
+
+            let mut stack_frames = Vec::new();
+            // SAFETY: `hp` and `ht` are valid open handles and `ht` is suspended by `ThreadSuspendGuard` during `GetThreadContext`/`StackWalk64`.
+            unsafe {
+                let mut ctx_rec: CONTEXT = zeroed();
+                let mut frame: STACKFRAME64 = zeroed();
+
+                #[cfg(target_arch = "x86_64")]
+                let machine_type: u32 = {
+                    ctx_rec.ContextFlags = windows::Win32::System::Diagnostics::Debug::CONTEXT_FULL_AMD64;
+                    0x8664
+                };
+                #[cfg(target_arch = "aarch64")]
+                let machine_type: u32 = {
+                    ctx_rec.ContextFlags = windows::Win32::System::Diagnostics::Debug::CONTEXT_FULL_ARM64;
+                    0xAA64
+                };
+                #[cfg(target_arch = "x86")]
+                let machine_type: u32 = {
+                    ctx_rec.ContextFlags = windows::Win32::System::Diagnostics::Debug::CONTEXT_FULL_X86;
+                    0x014c
+                };
+
+                if GetThreadContext(ht, &mut ctx_rec).is_ok() {
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        frame.AddrPC.Offset = ctx_rec.Rip;
+                        frame.AddrFrame.Offset = ctx_rec.Rbp;
+                        frame.AddrStack.Offset = ctx_rec.Rsp;
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        frame.AddrPC.Offset = ctx_rec.Pc;
+                        frame.AddrFrame.Offset = ctx_rec.Anonymous.Anonymous.Fp;
+                        frame.AddrStack.Offset = ctx_rec.Sp;
+                    }
+                    #[cfg(target_arch = "x86")]
+                    {
+                        frame.AddrPC.Offset = u64::from(ctx_rec.Eip);
+                        frame.AddrFrame.Offset = u64::from(ctx_rec.Ebp);
+                        frame.AddrStack.Offset = u64::from(ctx_rec.Esp);
+                    }
+                    frame.AddrPC.Mode = AddrModeFlat;
+                    frame.AddrFrame.Mode = AddrModeFlat;
+                    frame.AddrStack.Mode = AddrModeFlat;
+                    for _ in 0..8 {
+                        if !StackWalk64(
+                            machine_type,
+                            hp,
+                            ht,
+                            &mut frame,
+                            (&raw mut ctx_rec).cast(),
+                            None,
+                            Some(sym_table_access),
+                            Some(sym_module_base),
+                            None,
+                        )
+                        .as_bool()
+                        {
+                            break;
+                        }
+                        stack_frames.push(format!("{:#x}", frame.AddrPC.Offset));
+                    }
+                }
+            }
+            stack_frames
         }
 
-        // SAFETY: Queries Wait Chain Traversal (WCT) and bounded `StackWalk64` frames on hung threads, closing all thread/process/WCT handles.
-        unsafe {
-            let raw_wct = OpenThreadWaitChainSession(
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "x86")))]
+        fn capture_hung_thread_stack(_hp: HANDLE, _ht: HANDLE) -> Vec<String> {
+            Vec::new()
+        }
+
+        // SAFETY: Opens WCT session and queries hung thread wait chains and suspended thread stack traces via RAII guards.
+        let wct = WctSessionGuard(unsafe {
+            OpenThreadWaitChainSession(
                 windows::Win32::System::Diagnostics::Debug::OPEN_THREAD_WAIT_CHAIN_SESSION_FLAGS(0),
                 None,
-            );
-            let wct = if raw_wct.is_null() { None } else { Some(raw_wct) };
-            for (_hwnd, pid, tid, title) in ctx.hung {
-                let proc_name = pmap
-                    .get(&pid)
-                    .map(|v| v.0.clone())
-                    .unwrap_or_else(|| format!("PID {pid}"));
-                let mut wait_reason = "Window message pump unresponsive".to_string();
-                if let Some(session) = wct {
-                    let mut nodes = [WAITCHAIN_NODE_INFO::default(); 16];
-                    let mut node_count = 16u32;
-                    let mut is_cycle = BOOL(0);
-                    if GetThreadWaitChain(
-                        session,
+            )
+        });
+        // SAFETY: Queries the current Win32 thread ID to prevent suspending ourselves.
+        let current_tid = unsafe { GetCurrentThreadId() };
+
+        for (_hwnd, pid, tid, title) in ctx.hung {
+            let proc_name = pmap
+                .get(&pid)
+                .map(|v| v.0.clone())
+                .unwrap_or_else(|| format!("PID {pid}"));
+            let mut wait_reason = "Window message pump unresponsive".to_string();
+            if !wct.0.is_null() {
+                let mut nodes = [WAITCHAIN_NODE_INFO::default(); 16];
+                let mut node_count = 16u32;
+                let mut is_cycle = BOOL(0);
+                // SAFETY: `wct.0` is a valid non-null WCT session handle and `nodes` is a 16-element output array matching `node_count`.
+                let wct_ok = unsafe {
+                    GetThreadWaitChain(
+                        wct.0,
                         None,
                         WAIT_CHAIN_THREAD_OPTIONS(0),
                         tid,
@@ -1487,70 +1645,46 @@ impl ProcBackend for LiveProcBackend {
                         &mut is_cycle,
                     )
                     .is_ok()
-                        && node_count > 0
-                    {
-                        let ty: WCT_OBJECT_TYPE = nodes[0].ObjectType;
-                        wait_reason = format!("WCT ObjectType={} (cycle={})", ty.0, is_cycle.as_bool());
+                };
+                if wct_ok && node_count > 0 {
+                    let ty: WCT_OBJECT_TYPE = nodes[0].ObjectType;
+                    wait_reason = format!("WCT ObjectType={} (cycle={})", ty.0, is_cycle.as_bool());
+                }
+            }
+
+            let mut stack_frames = Vec::new();
+            // SAFETY: Opens target process read-only; `hp` closes automatically via `OwnedHandleGuard` even if opening `ht` fails.
+            if tid != current_tid
+                && let Ok(hp_raw) = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) }
+            {
+                let hp = OwnedHandleGuard(hp_raw);
+                // SAFETY: Opens target thread with context/query/suspend rights; `ht` closes automatically via `OwnedHandleGuard`.
+                if let Ok(ht_raw) = unsafe {
+                    OpenThread(
+                        THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION | THREAD_SUSPEND_RESUME,
+                        false,
+                        tid,
+                    )
+                } {
+                    let ht = OwnedHandleGuard(ht_raw);
+                    let _sym = SymCleanupGuard::init(hp.0);
+                    if let Some(_suspend) = ThreadSuspendGuard::suspend(ht.0) {
+                        stack_frames = capture_hung_thread_stack(hp.0, ht.0);
                     }
                 }
-
-                let mut stack_frames = Vec::new();
-                if let (Ok(hp), Ok(ht)) = (
-                    OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid),
-                    OpenThread(THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, false, tid),
-                ) {
-                    let _ = SymInitialize(hp, None, true);
-                    let mut ctx_rec: CONTEXT = zeroed();
-                    ctx_rec.ContextFlags = windows::Win32::System::Diagnostics::Debug::CONTEXT_FLAGS(0x0010_001F); // CONTEXT_FULL on x64
-                    if GetThreadContext(ht, &mut ctx_rec).is_ok() {
-                        let mut frame: STACKFRAME64 = zeroed();
-                        #[cfg(target_arch = "x86_64")]
-                        {
-                            frame.AddrPC.Offset = ctx_rec.Rip;
-                            frame.AddrFrame.Offset = ctx_rec.Rbp;
-                            frame.AddrStack.Offset = ctx_rec.Rsp;
-                        }
-                        frame.AddrPC.Mode = windows::Win32::System::Diagnostics::Debug::AddrModeFlat;
-                        frame.AddrFrame.Mode = windows::Win32::System::Diagnostics::Debug::AddrModeFlat;
-                        frame.AddrStack.Mode = windows::Win32::System::Diagnostics::Debug::AddrModeFlat;
-                        for _ in 0..8 {
-                            if !StackWalk64(
-                                0x8664,
-                                hp,
-                                ht,
-                                &mut frame,
-                                (&raw mut ctx_rec).cast(),
-                                None,
-                                Some(sym_table_access),
-                                Some(sym_module_base),
-                                None,
-                            )
-                            .as_bool()
-                            {
-                                break;
-                            }
-                            stack_frames.push(format!("{:#x}", frame.AddrPC.Offset));
-                        }
-                    }
-                    let _ = CloseHandle(ht);
-                    let _ = CloseHandle(hp);
-                }
-
-                out.push(HungWindowEntry {
-                    pid,
-                    process_name: proc_name,
-                    window_title: title,
-                    hang_duration_ms: 5000,
-                    blocked_thread_id: tid,
-                    wait_reason,
-                    call_stack: stack_frames.join(" -> "),
-                    loaded_modules: String::new(),
-                    environment_strings: String::new(),
-                });
             }
-            if let Some(session) = wct {
-                CloseThreadWaitChainSession(session);
-            }
+
+            out.push(HungWindowEntry {
+                pid,
+                process_name: proc_name,
+                window_title: title,
+                hang_duration_ms: 5000,
+                blocked_thread_id: tid,
+                wait_reason,
+                call_stack: stack_frames.join(" -> "),
+                loaded_modules: String::new(),
+                environment_strings: String::new(),
+            });
         }
         Ok(out)
     }
@@ -1578,19 +1712,20 @@ impl ProcBackend for LiveProcBackend {
     fn list_memory_regions(&self, pid_filter: Option<u32>) -> Sys2RustResult<Vec<MemoryRegionEntry>> {
         let pid = self.effective_pid(pid_filter).unwrap_or_else(std::process::id);
         let mut out = Vec::new();
-        // SAFETY: Walks committed virtual memory regions via `VirtualQueryEx` and `GetMappedFileNameW` using stack buffers, then closes `h`.
+        // SAFETY: Walks committed virtual memory regions via `VirtualQueryEx` and `GetMappedFileNameW` using stack buffers, then closes `h` on drop.
         unsafe {
-            let Ok(h) = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) else {
+            let Ok(h_raw) = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) else {
                 return Err(Sys2RustError::PermissionDenied {
                     operation: "OpenProcess(PROCESS_VM_READ)",
                     detail: format!("Cannot read virtual memory map for PID {pid}"),
                     hint: "Run elevated or target a user-owned process".to_string(),
                 });
             };
+            let h = OwnedHandleGuard(h_raw);
             let mut addr = 0usize;
             let mut mbi: MEMORY_BASIC_INFORMATION = zeroed();
             while VirtualQueryEx(
-                h,
+                h.0,
                 Some(addr as *const c_void),
                 &mut mbi,
                 size_of::<MEMORY_BASIC_INFORMATION>(),
@@ -1618,7 +1753,7 @@ impl ProcBackend for LiveProcBackend {
                 let mut mapped = String::new();
                 if mbi.State == MEM_COMMIT && (mbi.Type == MEM_IMAGE || mbi.Type == MEM_MAPPED) {
                     let mut buf = [0u16; MAX_PATH as usize];
-                    let len = GetMappedFileNameW(h, mbi.BaseAddress, &mut buf);
+                    let len = GetMappedFileNameW(h.0, mbi.BaseAddress, &mut buf);
                     if len > 0 {
                         mapped = String::from_utf16_lossy(&buf[..len as usize]);
                     }
@@ -1641,7 +1776,6 @@ impl ProcBackend for LiveProcBackend {
                 }
                 addr = next;
             }
-            let _ = CloseHandle(h);
         }
         Ok(out)
     }
@@ -1654,26 +1788,26 @@ impl ProcBackend for LiveProcBackend {
             .map(|v| v.0.clone())
             .unwrap_or_else(|| format!("PID {pid}"));
 
-        // SAFETY: Queries remote PEB address via `NtQueryInformationProcess`, reads bounded `RTL_USER_PROCESS_PARAMETERS` and environment block via `ReadProcessMemory`, and closes `h`.
+        // SAFETY: Queries remote PEB address via `NtQueryInformationProcess`, reads bounded `RTL_USER_PROCESS_PARAMETERS` and environment block via `ReadProcessMemory`, and closes `h` on drop.
         unsafe {
-            let Ok(h) = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) else {
+            let Ok(h_raw) = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) else {
                 return Err(Sys2RustError::PermissionDenied {
                     operation: "OpenProcess(PROCESS_VM_READ)",
                     detail: format!("Cannot inspect PEB environment for PID {pid}"),
                     hint: "Run elevated or target a user-owned process".to_string(),
                 });
             };
+            let h = OwnedHandleGuard(h_raw);
             let mut pbi: ProcessBasicInfoRaw = zeroed();
             let mut ret = 0u32;
             let st = NtQueryInformationProcess(
-                h,
+                h.0,
                 ProcessBasicInformation,
                 (&raw mut pbi).cast(),
                 size_of::<ProcessBasicInfoRaw>() as u32,
                 &mut ret,
             );
             if st.0 < 0 || pbi.peb_base_address == 0 {
-                let _ = CloseHandle(h);
                 return Err(Sys2RustError::SourceUnavailable {
                     source_name: "NtQueryInformationProcess(ProcessBasicInformation)",
                     detail: format!("NTSTATUS {:#010x}", st.0 as u32),
@@ -1684,7 +1818,7 @@ impl ProcBackend for LiveProcBackend {
             let mut proc_params_ptr: usize = 0;
             let mut read_n = 0usize;
             if ReadProcessMemory(
-                h,
+                h.0,
                 (pbi.peb_base_address + 0x20) as *const c_void,
                 (&raw mut proc_params_ptr).cast(),
                 size_of::<usize>(),
@@ -1693,7 +1827,6 @@ impl ProcBackend for LiveProcBackend {
             .is_err()
                 || proc_params_ptr == 0
             {
-                let _ = CloseHandle(h);
                 return Ok(Vec::new());
             }
 
@@ -1704,7 +1837,7 @@ impl ProcBackend for LiveProcBackend {
                 buffer: 0,
             };
             let _ = ReadProcessMemory(
-                h,
+                h.0,
                 (proc_params_ptr + 0x38) as *const c_void,
                 (&raw mut cur_dir_us).cast(),
                 size_of::<UnicodeString>(),
@@ -1714,7 +1847,7 @@ impl ProcBackend for LiveProcBackend {
             if cur_dir_us.buffer != 0 && cur_dir_us.length > 0 && cur_dir_us.length <= 4096 {
                 let mut cd_buf = vec![0u8; usize::from(cur_dir_us.length)];
                 if ReadProcessMemory(
-                    h,
+                    h.0,
                     cur_dir_us.buffer as *const c_void,
                     cd_buf.as_mut_ptr().cast(),
                     cd_buf.len(),
@@ -1728,7 +1861,7 @@ impl ProcBackend for LiveProcBackend {
 
             let mut env_ptr: usize = 0;
             let _ = ReadProcessMemory(
-                h,
+                h.0,
                 (proc_params_ptr + 0x80) as *const c_void,
                 (&raw mut env_ptr).cast(),
                 size_of::<usize>(),
@@ -1738,7 +1871,7 @@ impl ProcBackend for LiveProcBackend {
             if env_ptr != 0 {
                 let mut env_buf = vec![0u8; 32 * 1024];
                 if ReadProcessMemory(
-                    h,
+                    h.0,
                     env_ptr as *const c_void,
                     env_buf.as_mut_ptr().cast(),
                     env_buf.len(),
@@ -1758,7 +1891,6 @@ impl ProcBackend for LiveProcBackend {
                     }
                 }
             }
-            let _ = CloseHandle(h);
             Ok(out)
         }
     }
@@ -1780,16 +1912,16 @@ impl ProcBackend for LiveProcBackend {
                 "[dry-run] would call TerminateProcess on PID {pid} (exit_code={exit_code})"
             ));
         }
-        // SAFETY: Opens `pid` with `PROCESS_TERMINATE`, calls `TerminateProcess`, and closes `h`.
+        // SAFETY: Opens `pid` with `PROCESS_TERMINATE`, calls `TerminateProcess`, and closes `h` on drop.
         unsafe {
-            let h = OpenProcess(PROCESS_TERMINATE, false, pid).map_err(|_| Sys2RustError::PermissionDenied {
-                operation: "OpenProcess(PROCESS_TERMINATE)",
-                detail: format!("Cannot open PID {pid} for termination"),
-                hint: "Run elevated as Administrator".to_string(),
-            })?;
-            let res = TerminateProcess(h, exit_code);
-            let _ = CloseHandle(h);
-            res.map_err(|e| Sys2RustError::OsError {
+            let h = OwnedHandleGuard(OpenProcess(PROCESS_TERMINATE, false, pid).map_err(|_| {
+                Sys2RustError::PermissionDenied {
+                    operation: "OpenProcess(PROCESS_TERMINATE)",
+                    detail: format!("Cannot open PID {pid} for termination"),
+                    hint: "Run elevated as Administrator".to_string(),
+                }
+            })?);
+            TerminateProcess(h.0, exit_code).map_err(|e| Sys2RustError::OsError {
                 api: "TerminateProcess",
                 code: e.code().0 as u32,
                 message: e.message(),
@@ -1803,15 +1935,20 @@ impl ProcBackend for LiveProcBackend {
         if dry_run {
             return Ok(format!("[dry-run] would call {op} on TID {tid}"));
         }
-        // SAFETY: Opens `tid` with `THREAD_SUSPEND_RESUME`, calls `SuspendThread` or `ResumeThread`, and closes `ht`.
+        // SAFETY: Opens `tid` with `THREAD_SUSPEND_RESUME`, calls `SuspendThread` or `ResumeThread`, and closes `ht` on drop.
         unsafe {
-            let ht = OpenThread(THREAD_SUSPEND_RESUME, false, tid).map_err(|_| Sys2RustError::PermissionDenied {
-                operation: "OpenThread(THREAD_SUSPEND_RESUME)",
-                detail: format!("Cannot open TID {tid}"),
-                hint: "Run elevated or verify thread ID".to_string(),
-            })?;
-            let prev = if suspend { SuspendThread(ht) } else { ResumeThread(ht) };
-            let _ = CloseHandle(ht);
+            let ht = OwnedHandleGuard(OpenThread(THREAD_SUSPEND_RESUME, false, tid).map_err(|_| {
+                Sys2RustError::PermissionDenied {
+                    operation: "OpenThread(THREAD_SUSPEND_RESUME)",
+                    detail: format!("Cannot open TID {tid}"),
+                    hint: "Run elevated or verify thread ID".to_string(),
+                }
+            })?);
+            let prev = if suspend {
+                SuspendThread(ht.0)
+            } else {
+                ResumeThread(ht.0)
+            };
             if prev == u32::MAX {
                 return Err(Sys2RustError::OsError {
                     api: op,
@@ -1829,30 +1966,28 @@ impl ProcBackend for LiveProcBackend {
                 "[dry-run] would close handle {handle:#x} in PID {pid} via DUPLICATE_CLOSE_SOURCE"
             ));
         }
-        // SAFETY: Opens `pid` with `PROCESS_DUP_HANDLE`, closes remote handle via `DuplicateHandle(DUPLICATE_CLOSE_SOURCE)`, and closes local handles.
+        // SAFETY: Opens `pid` with `PROCESS_DUP_HANDLE`, closes remote handle via `DuplicateHandle(DUPLICATE_CLOSE_SOURCE)`, and closes local handles via `OwnedHandleGuard`.
         unsafe {
-            let h_proc =
+            let h_proc = OwnedHandleGuard(
                 OpenProcess(windows::Win32::System::Threading::PROCESS_DUP_HANDLE, false, pid).map_err(|_| {
                     Sys2RustError::PermissionDenied {
                         operation: "OpenProcess(PROCESS_DUP_HANDLE)",
                         detail: format!("Cannot duplicate/close handle in PID {pid}"),
                         hint: "Run elevated as Administrator".to_string(),
                     }
-                })?;
-            let mut dup = HANDLE::default();
+                })?,
+            );
+            let mut dup_raw = HANDLE::default();
             let res = DuplicateHandle(
-                h_proc,
+                h_proc.0,
                 HANDLE(handle as *mut c_void),
                 GetCurrentProcess(),
-                &mut dup,
+                &mut dup_raw,
                 0,
                 false,
                 DUPLICATE_CLOSE_SOURCE,
             );
-            if !dup.is_invalid() {
-                let _ = CloseHandle(dup);
-            }
-            let _ = CloseHandle(h_proc);
+            let _dup = OwnedHandleGuard(dup_raw);
             res.map_err(|e| Sys2RustError::OsError {
                 api: "DuplicateHandle(DUPLICATE_CLOSE_SOURCE)",
                 code: e.code().0 as u32,
@@ -1889,7 +2024,7 @@ impl ProcBackend for LiveProcBackend {
             }
         }
 
-        // SAFETY: Attaches non-terminating debugger (`DebugSetProcessKillOnExit(false)`) with RAII `DebugAttachGuard`, drains bounded `DEBUG_EVENT`s, closes event file handles, and detaches cleanly.
+        // SAFETY: Attaches non-terminating debugger (`DebugSetProcessKillOnExit(false)`) with RAII `DebugAttachGuard`, drains bounded `DEBUG_EVENT`s, closes event file handles via `OwnedHandleGuard`, and detaches cleanly.
         unsafe {
             DebugActiveProcess(pid).map_err(|_| Sys2RustError::PermissionDenied {
                 operation: "DebugActiveProcess",
@@ -1917,17 +2052,13 @@ impl ProcBackend for LiveProcBackend {
                         DBG_EXCEPTION_NOT_HANDLED
                     }
                 } else {
-                    if ev.dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT {
-                        let h_file = ev.u.CreateProcessInfo.hFile;
-                        if !h_file.is_invalid() && !h_file.0.is_null() {
-                            let _ = CloseHandle(h_file);
-                        }
+                    let _h_file = if ev.dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT {
+                        Some(OwnedHandleGuard(ev.u.CreateProcessInfo.hFile))
                     } else if ev.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT {
-                        let h_file = ev.u.LoadDll.hFile;
-                        if !h_file.is_invalid() && !h_file.0.is_null() {
-                            let _ = CloseHandle(h_file);
-                        }
-                    }
+                        Some(OwnedHandleGuard(ev.u.LoadDll.hFile))
+                    } else {
+                        None
+                    };
                     DBG_CONTINUE
                 };
                 events.push(DebugEventEntry {

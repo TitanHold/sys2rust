@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -290,25 +291,59 @@ impl ProcBackend for UnsupportedProcBackend {
     }
 }
 
+pub const MAX_STALLED_WORKERS: usize = 8;
+
+fn decrement_stalled(counter: &AtomicUsize) {
+    let mut cur = counter.load(Ordering::Acquire);
+    while let Some(next) = cur.checked_sub(1) {
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+struct StalledWorkerDropGuard {
+    timed_out: Arc<AtomicBool>,
+    stalled_counter: Arc<AtomicUsize>,
+}
+
+impl Drop for StalledWorkerDropGuard {
+    fn drop(&mut self) {
+        if self.timed_out.swap(true, Ordering::SeqCst) {
+            decrement_stalled(&self.stalled_counter);
+        }
+    }
+}
+
 /// Bounded timeout worker wrapper preventing `NtQueryObject(ObjectNameInformation)` from
 /// blocking indefinitely on synchronous named pipe handles.
-pub fn query_with_timeout<F>(timeout_ms: u64, stalled_counter: &AtomicUsize, work: F) -> String
+pub fn query_with_timeout<F>(timeout_ms: u64, stalled_counter: &Arc<AtomicUsize>, work: F) -> String
 where
     F: FnOnce() -> Option<String> + Send + 'static,
 {
-    const MAX_STALLED_WORKERS: usize = 8;
     if stalled_counter.load(Ordering::Relaxed) >= MAX_STALLED_WORKERS {
         return "<pipe guard active: stalled worker cap reached>".to_string();
     }
     let (tx, rx) = mpsc::sync_channel(1);
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let worker_timed_out = Arc::clone(&timed_out);
+    let worker_stalled = Arc::clone(stalled_counter);
     std::thread::spawn(move || {
+        let _guard = StalledWorkerDropGuard {
+            timed_out: worker_timed_out,
+            stalled_counter: worker_stalled,
+        };
         let _ = tx.send(work());
     });
     match rx.recv_timeout(Duration::from_millis(timeout_ms.max(1))) {
         Ok(Some(name)) => name,
         Ok(None) => String::new(),
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            stalled_counter.fetch_add(1, Ordering::Relaxed);
+            stalled_counter.fetch_add(1, Ordering::SeqCst);
+            if timed_out.swap(true, Ordering::SeqCst) {
+                decrement_stalled(stalled_counter);
+            }
             "<query timeout: possible synchronous pipe>".to_string()
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => String::new(),
@@ -488,4 +523,57 @@ pub fn parse_peb_environment_block(bytes: &[u8]) -> Vec<(String, String)> {
         }
     }
     pairs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn query_with_timeout_drops_unrun_closure_at_stalled_cap() {
+        let stalled = Arc::new(AtomicUsize::new(MAX_STALLED_WORKERS));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = DropFlag(Arc::clone(&dropped));
+
+        let res = query_with_timeout(25, &stalled, move || {
+            let _keep = guard;
+            Some("unreachable".to_string())
+        });
+
+        assert_eq!(res, "<pipe guard active: stalled worker cap reached>");
+        assert!(dropped.load(Ordering::SeqCst), "unrun closure must drop captured guard");
+        assert_eq!(stalled.load(Ordering::SeqCst), MAX_STALLED_WORKERS);
+    }
+
+    #[test]
+    fn query_with_timeout_late_completion_decrements_stalled_counter_to_zero() {
+        let stalled = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+
+        let res = query_with_timeout(15, &stalled, move || {
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+            Some("late_name".to_string())
+        });
+
+        assert_eq!(res, "<query timeout: possible synchronous pipe>");
+        assert_eq!(stalled.load(Ordering::SeqCst), 1);
+
+        let _ = release_tx.send(());
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while stalled.load(Ordering::SeqCst) != 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(stalled.load(Ordering::SeqCst), 0);
+
+        // Verify decrement_stalled never underflows when already at 0.
+        decrement_stalled(&stalled);
+        assert_eq!(stalled.load(Ordering::SeqCst), 0);
+    }
 }
