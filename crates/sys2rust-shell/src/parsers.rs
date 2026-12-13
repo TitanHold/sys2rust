@@ -552,11 +552,17 @@ where
     out
 }
 
+fn is_unc_path(path: &str) -> bool {
+    let b = path.trim_start().as_bytes();
+    b.len() >= 2 && matches!(b[0], b'\\' | b'/') && matches!(b[1], b'\\' | b'/')
+}
+
 fn is_windows_absolute_path(path: &str) -> bool {
+    if is_unc_path(path) {
+        return false;
+    }
     let b = path.as_bytes();
-    let is_drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/');
-    let is_unc = path.starts_with(r"\\") && path[2..].split('\\').filter(|s| !s.is_empty()).count() >= 2;
-    is_drive || is_unc
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
 }
 
 fn contains_parent_traversal(path: &str) -> bool {
@@ -643,9 +649,18 @@ where
         }
     };
 
-    if raw_exe.is_empty() || raw_exe.contains('"') {
+    if raw_exe.is_empty()
+        || raw_exe.contains('"')
+        || raw_exe.contains('\0')
+        || raw_exe.chars().any(|c| matches!(c, '\r' | '\n'))
+    {
         return Err(Sys2RustError::InvalidArgument(format!(
             "invalid executable token in UninstallString '{raw}'"
+        )));
+    }
+    if is_unc_path(raw_exe) {
+        return Err(Sys2RustError::InvalidArgument(format!(
+            "refusing UNC uninstaller path '{raw_exe}'"
         )));
     }
 
@@ -655,6 +670,21 @@ where
         raw_exe.to_string()
     };
     let expanded_trimmed = expanded_exe.trim();
+
+    if expanded_trimmed.is_empty()
+        || expanded_trimmed.contains('"')
+        || expanded_trimmed.contains('\0')
+        || expanded_trimmed.chars().any(|c| matches!(c, '\r' | '\n'))
+    {
+        return Err(Sys2RustError::InvalidArgument(format!(
+            "invalid expanded executable token in UninstallString '{raw}'"
+        )));
+    }
+    if is_unc_path(expanded_trimmed) {
+        return Err(Sys2RustError::InvalidArgument(format!(
+            "refusing UNC uninstaller path '{expanded_trimmed}'"
+        )));
+    }
 
     let application = if !expanded_trimmed.contains(['\\', '/', ':']) {
         if expanded_trimmed.eq_ignore_ascii_case("msiexec") || expanded_trimmed.eq_ignore_ascii_case("msiexec.exe") {
@@ -671,7 +701,7 @@ where
     } else {
         if !is_windows_absolute_path(expanded_trimmed) {
             return Err(Sys2RustError::InvalidArgument(format!(
-                "uninstaller path '{expanded_trimmed}' must be an absolute drive or UNC path"
+                "uninstaller path '{expanded_trimmed}' must be an absolute drive path"
             )));
         }
         if contains_parent_traversal(expanded_trimmed) {
@@ -1002,6 +1032,83 @@ mod validator_tests {
             assert!(
                 parse_uninstall_command_with(bad, sys32, env_fn).is_err(),
                 "expected rejection for malformed/unsafe UninstallString {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn uninstall_command_parser_rejects_unc_paths_before_and_after_env_expansion() {
+        let sys32 = Path::new(r"C:\Windows\System32");
+        let forbid_lookup = |name: &str| -> Option<String> {
+            panic!("env_lookup should not be called for pre-expansion UNC path (var={name})");
+        };
+
+        for pre_unc in [
+            r"\\server\share\uninst.exe /S",
+            r#""\\server\share\My App\uninst.exe" /quiet"#,
+            "//server/share/uninst.exe /S",
+            r#""//server/share/uninst.exe" /S"#,
+            r"\\?\UNC\server\share\uninst.exe /S",
+            r#""\\?\UNC\server\share\uninst.exe" /S"#,
+            r"\\.\UNC\server\share\uninst.exe /S",
+            r"\\server\share\%SUBDIR%\uninst.exe /S",
+            r#""//server/share/%SUBDIR%/uninst.exe" /S"#,
+            r#""\\?\UNC\server\%SUBDIR%\uninst.exe" /S"#,
+        ] {
+            let err = parse_uninstall_command_with(pre_unc, sys32, forbid_lookup).unwrap_err();
+            assert!(
+                err.to_string().contains("UNC") || err.to_string().contains("absolute"),
+                "unexpected error for {pre_unc:?}: {err}"
+            );
+        }
+
+        let unc_env = |name: &str| -> Option<String> {
+            match name {
+                "UNC_BACKSLASH" => Some(r"\\attacker\share".to_string()),
+                "UNC_SLASH" => Some("//attacker/share".to_string()),
+                "UNC_EXT" => Some(r"\\?\UNC\attacker\share".to_string()),
+                _ => None,
+            }
+        };
+
+        for post_unc in [
+            r"%UNC_BACKSLASH%\uninst.exe /S",
+            r#""%UNC_BACKSLASH%\App\uninst.exe" /S"#,
+            "%UNC_SLASH%/uninst.exe /S",
+            r#""%UNC_SLASH%/uninst.exe" /S"#,
+            r"%UNC_EXT%\uninst.exe /S",
+            r#""%UNC_EXT%\uninst.exe" /S"#,
+        ] {
+            assert!(
+                parse_uninstall_command_with(post_unc, sys32, unc_env).is_err(),
+                "expected post-expansion UNC rejection for {post_unc:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn uninstall_command_parser_revalidates_post_env_expansion_executable_path() {
+        let sys32 = Path::new(r"C:\Windows\System32");
+        let poison_env = |name: &str| -> Option<String> {
+            match name {
+                "WITH_QUOTE" => Some(r#"C:\Program Files\App" \calc.exe"#.to_string()),
+                "WITH_NUL" => Some("C:\\Program Files\\App\\uninst\0.exe".to_string()),
+                "WITH_CR" => Some("C:\\Program Files\\App\\uninst\r.exe".to_string()),
+                "WITH_LF" => Some("C:\\Program Files\\App\\uninst\n.exe".to_string()),
+                _ => None,
+            }
+        };
+
+        for raw in [
+            r#""%WITH_QUOTE%" /S"#,
+            r"%WITH_QUOTE% /S",
+            r#""%WITH_NUL%" /S"#,
+            r#""%WITH_CR%" /S"#,
+            r#""%WITH_LF%" /S"#,
+        ] {
+            assert!(
+                parse_uninstall_command_with(raw, sys32, poison_env).is_err(),
+                "expected post-expansion character rejection for {raw:?}"
             );
         }
     }

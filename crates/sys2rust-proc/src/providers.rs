@@ -1284,7 +1284,7 @@ mod tests {
 
     #[test]
     fn pipe_timeout_guard_prevents_blocking_indefinitely() {
-        let stalled = AtomicUsize::new(0);
+        let stalled = Arc::new(AtomicUsize::new(0));
         let t0 = Instant::now();
         let res = query_with_timeout(25, &stalled, || {
             std::thread::sleep(std::time::Duration::from_millis(300));
