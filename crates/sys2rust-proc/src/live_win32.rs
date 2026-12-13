@@ -1653,23 +1653,23 @@ impl ProcBackend for LiveProcBackend {
             }
 
             let mut stack_frames = Vec::new();
-            // SAFETY: Opens target process read-only; `hp` closes automatically via `OwnedHandleGuard` even if opening `ht` fails.
-            if tid != current_tid
-                && let Ok(hp_raw) = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) }
-            {
-                let hp = OwnedHandleGuard(hp_raw);
-                // SAFETY: Opens target thread with context/query/suspend rights; `ht` closes automatically via `OwnedHandleGuard`.
-                if let Ok(ht_raw) = unsafe {
-                    OpenThread(
-                        THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION | THREAD_SUSPEND_RESUME,
-                        false,
-                        tid,
-                    )
-                } {
-                    let ht = OwnedHandleGuard(ht_raw);
-                    let _sym = SymCleanupGuard::init(hp.0);
-                    if let Some(_suspend) = ThreadSuspendGuard::suspend(ht.0) {
-                        stack_frames = capture_hung_thread_stack(hp.0, ht.0);
+            if tid != current_tid {
+                // SAFETY: Opens target process read-only; `hp` closes automatically via `OwnedHandleGuard` even if opening `ht` fails.
+                if let Ok(hp_raw) = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) } {
+                    let hp = OwnedHandleGuard(hp_raw);
+                    // SAFETY: Opens target thread with context/query/suspend rights; `ht` closes automatically via `OwnedHandleGuard`.
+                    if let Ok(ht_raw) = unsafe {
+                        OpenThread(
+                            THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION | THREAD_SUSPEND_RESUME,
+                            false,
+                            tid,
+                        )
+                    } {
+                        let ht = OwnedHandleGuard(ht_raw);
+                        let _sym = SymCleanupGuard::init(hp.0);
+                        if let Some(_suspend) = ThreadSuspendGuard::suspend(ht.0) {
+                            stack_frames = capture_hung_thread_stack(hp.0, ht.0);
+                        }
                     }
                 }
             }
