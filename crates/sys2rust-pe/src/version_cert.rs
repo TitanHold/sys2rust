@@ -35,7 +35,7 @@ pub struct PeInfoSummary {
 }
 
 fn align4(n: usize) -> usize {
-    (n + 3) & !3
+    n.saturating_add(3) & !3
 }
 
 fn read_utf16_nul_and_end(buf: &[u8], start: usize, limit: usize) -> Option<(String, usize)> {
