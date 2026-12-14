@@ -409,15 +409,19 @@ fn variant_to_string(v: &VARIANT) -> String {
         if vt == VT_BOOL {
             return (v.Anonymous.Anonymous.Anonymous.boolVal.0 != 0).to_string();
         }
-        if vt.0 & VT_ARRAY.0 != 0 && vt.0 & VT_BSTR.0 != 0 {
+        const VT_TYPEMASK_VAL: u16 = 0x0FFF;
+        if (vt.0 & VT_ARRAY.0) != 0 && (vt.0 & VT_TYPEMASK_VAL) == VT_BSTR.0 {
             let psa = v.Anonymous.Anonymous.Anonymous.parray;
             if psa.is_null() {
                 return String::new();
             }
             let lb = SafeArrayGetLBound(psa, 1).unwrap_or(0);
             let ub = SafeArrayGetUBound(psa, 1).unwrap_or(-1);
+            if lb > ub {
+                return String::new();
+            }
             let mut items = Vec::new();
-            for idx in lb..=ub {
+            for idx in (lb..=ub).take(4096) {
                 let mut elem = BSTR::default();
                 if SafeArrayGetElement(psa, &idx, (&raw mut elem).cast()).is_ok() {
                     items.push(elem.to_string());
@@ -1621,8 +1625,22 @@ impl HwBackend for LiveHwBackend {
             return Ok(format!("disabled Drivers32 codec '{codec_id}'"));
         }
 
-        // DirectShow CLSID merit/disable toggle
+        // DirectShow CLSID merit/disable toggle (strict GUID validation blocks registry path traversal)
         if codec_id.starts_with('{') && codec_id.ends_with('}') {
+            let is_valid_guid = codec_id.len() == 38
+                && codec_id.as_bytes()[9] == b'-'
+                && codec_id.as_bytes()[14] == b'-'
+                && codec_id.as_bytes()[19] == b'-'
+                && codec_id.as_bytes()[24] == b'-'
+                && codec_id[1..37]
+                    .bytes()
+                    .enumerate()
+                    .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit());
+            if !is_valid_guid {
+                return Err(Sys2RustError::InvalidArgument(format!(
+                    "invalid DirectShow codec CLSID '{codec_id}': expected {{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}}"
+                )));
+            }
             let clsid_path = format!(r"SOFTWARE\Classes\CLSID\{codec_id}");
             let ck = hklm
                 .open_subkey_with_flags(&clsid_path, KEY_READ | KEY_WRITE)

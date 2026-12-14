@@ -275,7 +275,7 @@ fn extract_embedded_resource(res_blob: &[u8], offset: u32) -> (Vec<u8>, u32, Str
 }
 
 fn align4(n: usize) -> usize {
-    (n + 3) & !3
+    n.saturating_add(3) & !3
 }
 
 fn read_heap_idx(buf: &[u8], off: usize, size: usize) -> usize {
@@ -372,25 +372,72 @@ fn table_row_size(tid: usize, str_sz: usize, guid_sz: usize, blob_sz: usize, cou
     }
 }
 
+fn sanitize_resource_filename(raw: &str, idx: usize) -> String {
+    let mut clean: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = clean.trim_matches(['.', ' ']);
+    if trimmed.is_empty() || clean == "." || clean == ".." || clean.chars().all(|c| c == '.') {
+        clean = format!("resource_{idx}.bin");
+    }
+    let stem_upper = clean.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let is_reserved = matches!(
+        stem_upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_reserved {
+        clean = format!("res_{clean}");
+    }
+    if clean.len() > 200 {
+        clean.truncate(200);
+    }
+    clean
+}
+
 pub fn extract_dotnet_resources(resources: &[DotNetResource], out_dir: &Path) -> Sys2RustResult<Vec<PathBuf>> {
     fs::create_dir_all(out_dir)?;
     let mut written = Vec::new();
-    for res in resources {
+    let mut used_names = std::collections::HashSet::new();
+    for (idx, res) in resources.iter().enumerate() {
         if res.data.is_empty() {
             continue;
         }
-        let clean: String = res
-            .resource_name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let path = out_dir.join(clean);
+        let base = sanitize_resource_filename(&res.resource_name, idx);
+        let mut candidate = base.clone();
+        let mut suffix = 1usize;
+        while !used_names.insert(candidate.to_ascii_lowercase()) {
+            candidate = format!("{base}_{suffix}");
+            suffix += 1;
+        }
+        let path = out_dir.join(candidate);
         fs::write(&path, &res.data)?;
         written.push(path);
     }
