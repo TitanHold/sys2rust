@@ -15,6 +15,16 @@ Ready-to-submit **WinGet** & **Linux Homebrew** manifests live in [`packaging/`]
 
 > **Platform Support:** Windows (`x86_64`) and Linux (`x86_64`). macOS is currently not supported for the time being.
 
+<!-- GUAP-ALPHA-START -->
+## v1 Alpha Pre-Release & Screenshots
+
+- **Initial v1 Alpha Release (`2026.12.15-a062`)**: [Sys2Rust v1 Alpha (2026.12.15-a062)](https://github.com/TitanHold/sys2rust/releases/tag/2026.12.15-a062) *(Windows `x86_64` static CRT + Linux `x86_64`; clean-OS Windows Sandbox verified in `gate-20261215092540`)*.
+
+| Native Win32 (`sys2rust-win32.exe`) | Cross-Platform Iced 0.14 (`sys2rust-iced`) |
+| :---: | :---: |
+| ![sys2rust Win32 GUI](docs/screenshots/sys2rust-win32.png) | ![sys2rust Iced GUI](docs/screenshots/sys2rust-iced.png) |
+<!-- GUAP-ALPHA-END -->
+
 **`sys2rust`** is a 100% pure-Rust 48-tool Windows process/ETW, hardware/SMBIOS/ACPI firmware, shell/registry extension, and PE32/PE32+/ECMA-335 `.NET` inspection suite built on [`guap-kit`](https://github.com/TitanHold/guap-kit):
 1. **`sys2rust-win32`** (**WinSafe `0.0.29`**) — Native zero-GPU Win32 virtual list console (`LVS_OWNERDATA`, ComCtl v6, Per-Monitor DPI v2).
 2. **`sys2rust-iced`** (**Iced `0.14`**) — Cross-platform retained-mode GUI (`wgpu` + `tiny-skia` CPU fallback).
