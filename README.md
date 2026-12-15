@@ -11,7 +11,9 @@ Part of the **GUAP** Ecosystem (`guap.ca`) • [**Project Hub & Web Documentatio
 > [!WARNING]
 > **Status: Alpha — Active Development, Not Ready for Public Use** — Beta builds are planned for Q1 2027.
 
-Ready-to-submit **WinGet** & **Homebrew** manifests live in [`packaging/`](packaging/README.md).
+Ready-to-submit **WinGet** & **Linux Homebrew** manifests live in [`packaging/`](packaging/README.md).
+
+> **Platform Support:** Windows (`x86_64`) and Linux (`x86_64`). macOS is currently not supported for the time being.
 
 **`sys2rust`** is a 100% pure-Rust 48-tool Windows process/ETW, hardware/SMBIOS/ACPI firmware, shell/registry extension, and PE32/PE32+/ECMA-335 `.NET` inspection suite built on [`guap-kit`](https://github.com/TitanHold/guap-kit):
 1. **`sys2rust-win32`** (**WinSafe `0.0.29`**) — Native zero-GPU Win32 virtual list console (`LVS_OWNERDATA`, ComCtl v6, Per-Monitor DPI v2).
@@ -146,7 +148,7 @@ sys2rust/
 sys2rust list
 sys2rust diag
 
-# Pure-Rust PE32 / PE32+ / .NET inspection (works offline on Windows, Linux, macOS)
+# Pure-Rust PE32 / PE32+ / .NET inspection (works offline on Windows and Linux)
 sys2rust pe info --path target\debug\sys2rust.exe --format json
 sys2rust pe exports --path C:\Windows\System32\kernel32.dll --limit 25 --format markdown
 sys2rust --offline --format csv --export pe.csv --custody pe.custody.json pe info --path sample.exe
