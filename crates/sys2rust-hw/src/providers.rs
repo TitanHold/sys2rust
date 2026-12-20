@@ -1546,6 +1546,15 @@ mod tests {
             normalize_driver_path(r"system32\drivers\disk.sys", r"C:\Windows"),
             r"C:\Windows\system32\drivers\disk.sys"
         );
+        // Regression: non-ASCII driver paths must not panic on the 4-byte prefix check.
+        assert_eq!(
+            normalize_driver_path("C:\\\u{00e9}\\driver.sys", r"C:\Windows"),
+            "C:\\\u{00e9}\\driver.sys"
+        );
+        assert_eq!(
+            normalize_driver_path("\u{9a71}\u{52a8}\\driver.sys", r"C:\Windows"),
+            "\u{9a71}\u{52a8}\\driver.sys"
+        );
 
         // 3. control_device error propagation maps E_ACCESSDENIED / ERROR_ACCESS_DENIED to PermissionDenied
         #[cfg(windows)]

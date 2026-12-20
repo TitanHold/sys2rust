@@ -11,7 +11,9 @@ use guap_mcp::PolicyMode;
 use guap_table::{GuapQuery, TableProvider, TableQuery};
 use sys2rust_core::{Sys2RustConfig, check_availability, init_logging};
 use sys2rust_hw::{all_hw_providers, default_hw_backend};
-use sys2rust_mcp::{build_sys2rust_registry, print_tools_manifest_json, serve_mcp_stdio, synthetic_gac_root};
+use sys2rust_mcp::{
+    build_sys2rust_registry, print_tools_manifest_json, serve_mcp_stdio_with_rollback_dir, synthetic_gac_root,
+};
 use sys2rust_pe::{
     PeTargetSource, all_pe_providers,
     dotnet::{extract_dotnet_resources, parse_dotnet_metadata},
@@ -293,6 +295,9 @@ struct McpArgs {
     /// Enable mutating actions (still requires confirm_destructive=true per call)
     #[arg(long)]
     allow_mutating: bool,
+    /// Directory for persisted rollback snapshots
+    #[arg(long, value_name = "PATH")]
+    rollback_dir: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -533,7 +538,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 println!("{}", print_tools_manifest_json(policy, &cfg)?);
                 return Ok(());
             }
-            serve_mcp_stdio(policy, &cfg)
+            serve_mcp_stdio_with_rollback_dir(policy, &cfg, args.rollback_dir.as_deref())
         }
         Commands::Gui(args) => launch_sibling_gui(args.iced),
         Commands::Action(args) => {
@@ -619,8 +624,26 @@ mod tests {
             p3.command,
             Some(Commands::Mcp(McpArgs {
                 tools: true,
-                allow_mutating: true
+                allow_mutating: true,
+                rollback_dir: None,
             }))
+        ));
+
+        let p4 = Cli::try_parse_from([
+            "sys2rust",
+            "mcp",
+            "--allow-mutating",
+            "--rollback-dir",
+            "/tmp/sys2rust-rb",
+        ])
+        .unwrap();
+        assert!(matches!(
+            p4.command,
+            Some(Commands::Mcp(McpArgs {
+                tools: false,
+                allow_mutating: true,
+                rollback_dir: Some(ref p),
+            })) if p == &PathBuf::from("/tmp/sys2rust-rb")
         ));
     }
 

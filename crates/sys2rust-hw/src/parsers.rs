@@ -137,7 +137,12 @@ pub fn normalize_driver_path(raw: &str, windir: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let without_nt = if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case(r"\??\") {
+    let without_nt = if trimmed
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"\??\"))
+    {
+        // The matched prefix is ASCII, so byte index 4 is a UTF-8 char boundary.
         &trimmed[4..]
     } else {
         trimmed
