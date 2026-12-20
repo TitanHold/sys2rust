@@ -23,8 +23,7 @@
   "target_mode": "dual",
   "supported_os": [
     "windows",
-    "linux",
-    "macos"
+    "linux"
   ],
   "requires_elevation_live": true,
   "offline_args": [
@@ -67,8 +66,7 @@
       "offline_args": [],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": false,
       "unavailable_reason_offline": "Requires live PnP / Sysfs hardware tree enumeration."
@@ -137,8 +135,7 @@
       ],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": false,
       "unavailable_reason_offline": null
@@ -167,8 +164,7 @@
       ],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": false,
       "unavailable_reason_offline": null
@@ -184,8 +180,7 @@
       ],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": false,
       "unavailable_reason_offline": null
@@ -201,8 +196,7 @@
       ],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": false,
       "unavailable_reason_offline": null
@@ -218,8 +212,7 @@
       ],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": false,
       "unavailable_reason_offline": null
@@ -235,8 +228,7 @@
       ],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": false,
       "unavailable_reason_offline": null
@@ -252,8 +244,7 @@
       ],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": false,
       "unavailable_reason_offline": null
@@ -269,8 +260,7 @@
       ],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": false,
       "unavailable_reason_offline": null
@@ -310,8 +300,7 @@
       "offline_args": [],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": false,
       "unavailable_reason_offline": "Requires active process loaded-module inspection."
@@ -404,8 +393,7 @@
       "offline_args": [],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": false,
       "unavailable_reason_offline": "Requires access to live OS process table / procfs."
@@ -445,8 +433,7 @@
       "offline_args": [],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": false,
       "unavailable_reason_offline": "Enumerates live OS thread scheduler state."
@@ -748,8 +735,7 @@
       "offline_args": [],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": true,
       "unavailable_reason_offline": "Enables, disables, or runs live scheduled tasks."
@@ -776,8 +762,7 @@
       "offline_args": [],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": true,
       "unavailable_reason_offline": "Attaches live Win32 DebugActiveProcess / ptrace to a running PID."
@@ -791,8 +776,7 @@
       "offline_args": [],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": true,
       "unavailable_reason_offline": "Sends TerminateProcess / SIGKILL to running host processes."
@@ -806,8 +790,7 @@
       "offline_args": [],
       "supported_os": [
         "windows",
-        "linux",
-        "macos"
+        "linux"
       ],
       "requires_elevation_live": true,
       "unavailable_reason_offline": "Suspends or resumes active threads in running host processes."
