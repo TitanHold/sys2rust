@@ -184,7 +184,9 @@ pub fn build_sys2rust_registry_with_rollback_dir(
 }
 
 pub fn registry_from_wiring(policy: PolicyMode, wiring: SuiteWiring) -> McpServerRegistry {
-    let mut reg = McpServerRegistry::new(policy).with_server_info("sys2rust", env!("CARGO_PKG_VERSION"));
+    let mut reg = McpServerRegistry::new(policy)
+        .with_server_info("sys2rust", env!("CARGO_PKG_VERSION"))
+        .with_rollback_store(wiring.rollback_store);
     for provider in wiring.providers {
         reg.register_table(provider);
     }
@@ -509,7 +511,7 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": 106,
                 "method": "guap/rollback",
-                "params": { "snapshot": snapshot_val, "confirm_destructive": true, "dry_run": false }
+                "params": { "snapshot": snapshot_val.clone(), "confirm_destructive": true, "dry_run": false }
             }))
             .unwrap();
         assert!(rb_ok.get("error").is_none());
@@ -517,5 +519,117 @@ mod tests {
         assert_eq!(rb_ok["result"]["structuredContent"]["status"], json!("ok"));
         assert_eq!(rb_ok["result"]["structuredContent"]["dry_run"], json!(false));
         assert_eq!(rb_ok["result"]["structuredContent"]["drift_detected"], json!(true));
+
+        // Live rollback atomically consumes the persisted receipt so replay fails closed with -32003.
+        assert!(
+            !expected_file.exists(),
+            "consumed rollback file should be deleted at {}",
+            expected_file.display()
+        );
+        let replay_err = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 107,
+                "method": "guap/rollback",
+                "params": { "snapshot": snapshot_val, "confirm_destructive": true, "dry_run": false }
+            }))
+            .unwrap();
+        assert_eq!(replay_err["error"]["code"], json!(-32003));
+    }
+
+    #[test]
+    fn guap_rollback_authenticates_persisted_snapshot_across_restarts_and_is_single_use() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Sys2RustConfig {
+            allow_mutating: true,
+            offline_fixture_dir: Some(PathBuf::from(".")),
+            ..Sys2RustConfig::default()
+        };
+
+        // Process 1: execute a live mutation and drop the registry to simulate restart.
+        let (snapshot_val, snapshot_id) = {
+            let reg1 =
+                build_sys2rust_registry_with_rollback_dir(PolicyMode::AllowMutating, &cfg, Some(tmp.path())).unwrap();
+            let exec_resp = reg1
+                .handle_jsonrpc_request(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 201,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "hw_service_control",
+                        "arguments": {
+                            "service_name": "Spooler",
+                            "action": "start",
+                            "confirm_destructive": true,
+                            "dry_run": false
+                        }
+                    }
+                }))
+                .unwrap();
+            assert!(exec_resp.get("error").is_none());
+            let exec_parsed: Value =
+                serde_json::from_str(exec_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+            let snap = exec_parsed["rollback_snapshot"].clone();
+            let id = snap["snapshot_id"].as_str().unwrap().to_string();
+            (snap, id)
+        };
+
+        let expected_file = tmp.path().join(format!("{snapshot_id}.rollback.json"));
+        assert!(expected_file.is_file());
+
+        // Process 2: fresh registry with empty in-memory issued_snapshots authenticates via RollbackStore.
+        let reg2 =
+            build_sys2rust_registry_with_rollback_dir(PolicyMode::AllowMutating, &cfg, Some(tmp.path())).unwrap();
+
+        // Tampered snapshot must fail closed (-32003) and leave the persisted receipt intact.
+        let mut tampered = snapshot_val.clone();
+        tampered["before_state"]["status"] = json!("Running");
+        let tampered_err = reg2
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 202,
+                "method": "guap/rollback",
+                "params": { "snapshot": tampered, "confirm_destructive": true, "dry_run": false }
+            }))
+            .unwrap();
+        assert_eq!(tampered_err["error"]["code"], json!(-32003));
+        assert!(expected_file.is_file());
+
+        // Untampered persisted snapshot succeeds across process restart and is consumed on disk.
+        let rb_ok = reg2
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 203,
+                "method": "guap/rollback",
+                "params": { "snapshot": snapshot_val.clone(), "confirm_destructive": true, "dry_run": false }
+            }))
+            .unwrap();
+        assert!(rb_ok.get("error").is_none(), "cross-process rollback failed: {rb_ok}");
+        assert_eq!(rb_ok["result"]["isError"], json!(false));
+        assert_eq!(rb_ok["result"]["structuredContent"]["status"], json!("ok"));
+        assert!(!expected_file.exists());
+
+        // Replaying the consumed snapshot on reg2 or a third restarted registry fails closed.
+        let replay_same = reg2
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 204,
+                "method": "guap/rollback",
+                "params": { "snapshot": snapshot_val.clone(), "confirm_destructive": true, "dry_run": false }
+            }))
+            .unwrap();
+        assert_eq!(replay_same["error"]["code"], json!(-32003));
+
+        let reg3 =
+            build_sys2rust_registry_with_rollback_dir(PolicyMode::AllowMutating, &cfg, Some(tmp.path())).unwrap();
+        let replay_fresh = reg3
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 205,
+                "method": "guap/rollback",
+                "params": { "snapshot": snapshot_val, "confirm_destructive": true, "dry_run": false }
+            }))
+            .unwrap();
+        assert_eq!(replay_fresh["error"]["code"], json!(-32003));
     }
 }

@@ -2,11 +2,12 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io;
 use std::path::Path;
 
 use guap_export::{
-    CustodyLeaf, CustodyManifest, ExportError, ExportFormat, ExportOptions, build_custody_manifest, export_table,
-    sha256_hex, sha512_hex, write_custody_manifest_json, write_table_export,
+    CustodyLeaf, CustodyManifest, ExportError, ExportFormat, ExportOptions, export_table, sha256_hex, sha512_hex,
+    try_build_custody_manifest, write_custody_manifest_json, write_table_export,
 };
 use guap_table::TableData;
 
@@ -35,13 +36,27 @@ pub fn write_table_report(
     write_table_export(data, path, format, opts)
 }
 
+fn ensure_not_symlink_if_present(path: &Path, label: &str) -> Result<(), ExportError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(ExportError::CustodyVerification(format!(
+            "refusing to write {label} through symbolic link '{}'",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
 pub fn write_bundle_report(
     tables: &[TableData],
     out_dir: &Path,
     format: ExportFormat,
     opts: &ExportOptions,
 ) -> Result<CustodyManifest, ExportError> {
+    ensure_not_symlink_if_present(out_dir, "bundle output directory")?;
     fs::create_dir_all(out_dir)?;
+    ensure_not_symlink_if_present(out_dir, "bundle output directory")?;
     let mut leaves = Vec::with_capacity(tables.len());
     let mut used_filenames: HashSet<String> = HashSet::new();
     used_filenames.insert("custody_manifest.json".to_string());
@@ -77,19 +92,20 @@ pub fn write_bundle_report(
             }
             counter += 1;
         };
-        let file_path = out_dir.join(filename);
+        let file_path = out_dir.join(&filename);
+        ensure_not_symlink_if_present(&file_path, "bundle artifact")?;
         let bytes = export_table(table, format, opts)?;
         fs::write(&file_path, &bytes)?;
         leaves.push(CustodyLeaf {
             index: idx,
-            path: file_path.display().to_string(),
+            path: filename,
             size_bytes: bytes.len() as u64,
             sha256: sha256_hex(&bytes),
             sha512: sha512_hex(&bytes),
         });
     }
 
-    let manifest = build_custody_manifest("sys2rust_bundle", &opts.tool_version, leaves);
+    let manifest = try_build_custody_manifest("sys2rust_bundle", &opts.tool_version, leaves)?;
     let manifest_path = out_dir.join("custody_manifest.json");
     write_custody_manifest_json(&manifest, &manifest_path)?;
     Ok(manifest)
@@ -172,12 +188,51 @@ mod tests {
             sample_table(""),
         ];
         let manifest = write_bundle_report(&tables, &bundle_dir, ExportFormat::Json, &opts).unwrap();
+        guap_export::verify_custody_manifest_strict(&manifest).unwrap();
         assert_eq!(manifest.artifact_count, 5);
+        assert_eq!(
+            manifest.leaves.iter().map(|l| l.path.as_str()).collect::<Vec<_>>(),
+            vec![
+                "Alpha_Tool.json",
+                "alpha_tool_2.json",
+                "ALPHA_TOOL_3.json",
+                "custody_manifest_2.json",
+                "table.json",
+            ]
+        );
         assert!(bundle_dir.join("Alpha_Tool.json").is_file());
         assert!(bundle_dir.join("alpha_tool_2.json").is_file());
         assert!(bundle_dir.join("ALPHA_TOOL_3.json").is_file());
         assert!(bundle_dir.join("custody_manifest_2.json").is_file());
         assert!(bundle_dir.join("table.json").is_file());
         assert!(bundle_dir.join("custody_manifest.json").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundle_report_rejects_symlink_output_dir_and_artifact() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let real_dir = tmp.path().join("real");
+        fs::create_dir_all(&real_dir).unwrap();
+        let link_dir = tmp.path().join("link_dir");
+        symlink(&real_dir, &link_dir).unwrap();
+
+        let opts = default_export_options(None);
+        let tables = vec![sample_table("proc_list")];
+        assert!(matches!(
+            write_bundle_report(&tables, &link_dir, ExportFormat::Json, &opts),
+            Err(ExportError::CustodyVerification(_))
+        ));
+
+        let outside = tmp.path().join("outside.txt");
+        fs::write(&outside, b"do-not-overwrite").unwrap();
+        symlink(&outside, real_dir.join("proc_list.json")).unwrap();
+        assert!(matches!(
+            write_bundle_report(&tables, &real_dir, ExportFormat::Json, &opts),
+            Err(ExportError::CustodyVerification(_))
+        ));
+        assert_eq!(fs::read(&outside).unwrap(), b"do-not-overwrite");
     }
 }

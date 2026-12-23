@@ -215,7 +215,7 @@ pub fn extract_resources(entries: &[ResourceEntry], out_dir: &Path) -> Sys2RustR
         };
         let stem = format!("{safe_type}_{safe_name}_{}", entry.language_id);
         let count = seen_counts
-            .entry((stem.clone(), ext.to_string()))
+            .entry((stem.to_ascii_lowercase(), ext.to_string()))
             .and_modify(|c| *c += 1)
             .or_insert(1);
         let filename = if *count == 1 {

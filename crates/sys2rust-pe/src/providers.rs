@@ -642,13 +642,32 @@ mod tests {
         };
 
         // 1. Duplicate (type, id, lang) resources (e.g. GNU ld dual RT_MANIFEST #1 1033)
+        //    and case-only colliding named resources on case-insensitive filesystems.
         let r1 = make_res(ResourceId::Numeric(24), ResourceId::Numeric(1), 1033, b"<a/>");
         let r2 = make_res(ResourceId::Numeric(24), ResourceId::Numeric(1), 1033, b"<b/>");
-        let extracted = extract_resources(&[r1, r2], tmp.path()).unwrap();
-        assert_eq!(extracted.len(), 2);
+        let r3 = make_res(
+            ResourceId::Numeric(10),
+            ResourceId::Name("Config".to_string()),
+            1033,
+            b"upper",
+        );
+        let r4 = make_res(
+            ResourceId::Numeric(10),
+            ResourceId::Name("config".to_string()),
+            1033,
+            b"lower",
+        );
+        let extracted = extract_resources(&[r1, r2, r3, r4], tmp.path()).unwrap();
+        assert_eq!(extracted.len(), 4);
         assert_ne!(extracted[0], extracted[1]);
+        assert_ne!(
+            extracted[2].file_name().unwrap().to_string_lossy().to_ascii_lowercase(),
+            extracted[3].file_name().unwrap().to_string_lossy().to_ascii_lowercase()
+        );
         assert_eq!(std::fs::read(&extracted[0]).unwrap(), b"<a/>");
         assert_eq!(std::fs::read(&extracted[1]).unwrap(), b"<b/>");
+        assert_eq!(std::fs::read(&extracted[2]).unwrap(), b"upper");
+        assert_eq!(std::fs::read(&extracted[3]).unwrap(), b"lower");
 
         // 2. Multi-language icon reassembly pairs matching (id, language_id)
         let mut grp_1033 = vec![0, 0, 1, 0, 1, 0];
