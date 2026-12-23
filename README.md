@@ -169,7 +169,7 @@ sys2rust --offline hw firmware --format json
 sys2rust --offline shell privacy-audit --format json
 
 # Dry-run vs policy-gated action execution
-sys2rust --dry-run action shell_privacy_audit_clean --args '{"categories":["Temp"]}'
+sys2rust --dry-run-only --dry-run action --id shell_privacy_audit_clean --args '{"categories":["Temp"]}'
 
 # Launch GUIs or MCP server
 sys2rust gui              # Native Win32 GUI (sys2rust-win32)
