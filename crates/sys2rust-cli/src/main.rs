@@ -12,7 +12,7 @@ use guap_table::{GuapQuery, TableProvider, TableQuery};
 use sys2rust_core::{Sys2RustConfig, check_availability, init_logging};
 use sys2rust_hw::{all_hw_providers, default_hw_backend};
 use sys2rust_mcp::{
-    build_sys2rust_registry, print_tools_manifest_json, serve_mcp_stdio_with_rollback_dir, synthetic_gac_root,
+    build_sys2rust_registry, create_synthetic_gac_dir, print_tools_manifest_json, serve_mcp_stdio_with_rollback_dir,
 };
 use sys2rust_pe::{
     PeTargetSource, all_pe_providers,
@@ -478,16 +478,20 @@ fn run_cli(cli: Cli) -> Result<()> {
         }
         Commands::Pe { sub } => {
             let ta = sub.target_args();
-            let gac_root = ta.gac_root.clone().or_else(|| {
-                if let Some(ref dir) = cli.offline_dir {
-                    let gac_sub = dir.join("gac");
-                    Some(if gac_sub.exists() { gac_sub } else { dir.clone() })
-                } else if cli.offline {
-                    Some(synthetic_gac_root())
-                } else {
-                    None
-                }
-            });
+            let mut _gac_guard = None;
+            let gac_root = if let Some(r) = ta.gac_root.clone() {
+                Some(r)
+            } else if let Some(ref dir) = cli.offline_dir {
+                let gac_sub = dir.join("gac");
+                Some(if gac_sub.exists() { gac_sub } else { dir.clone() })
+            } else if cli.offline {
+                let dir = create_synthetic_gac_dir()?;
+                let path = dir.path().to_path_buf();
+                _gac_guard = Some(dir);
+                Some(path)
+            } else {
+                None
+            };
             let src = if let Some(ref p) = ta.path {
                 maybe_extract_pe(sub, p)?;
                 Arc::new(PeTargetSource::FileOrDir {

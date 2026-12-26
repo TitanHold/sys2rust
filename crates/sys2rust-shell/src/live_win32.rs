@@ -21,6 +21,7 @@ use windows::Win32::System::ApplicationInstallationAndServicing::{
     MSIINSTALLCONTEXT, MSIINSTALLCONTEXT_ALL, MsiEnumProductsExW, MsiGetProductInfoExW,
 };
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
 };
@@ -145,6 +146,148 @@ fn system32_directory() -> PathBuf {
             .unwrap_or_else(|_| r"C:\Windows".to_string());
         PathBuf::from(windir).join("System32")
     }
+}
+
+fn expand_env_strings(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"');
+    if !trimmed.contains('%') {
+        return trimmed.to_string();
+    }
+    let wide = wide_z(trimmed);
+    // SAFETY: `wide` is NUL-terminated UTF-16; passing `None` queries the required buffer size in UTF-16 code units.
+    let needed = unsafe { ExpandEnvironmentStringsW(PCWSTR(wide.as_ptr()), None) } as usize;
+    if needed == 0 || needed > 32 * 1024 {
+        return trimmed.to_string();
+    }
+    let mut buf = vec![0u16; needed];
+    // SAFETY: `buf` has length `needed` as returned by the preceding `ExpandEnvironmentStringsW` call.
+    let copied = unsafe { ExpandEnvironmentStringsW(PCWSTR(wide.as_ptr()), Some(&mut buf)) } as usize;
+    if copied == 0 || copied > buf.len() {
+        return trimmed.to_string();
+    }
+    wchar_z_to_string(&buf[..copied])
+}
+
+fn has_unexpanded_env_var(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(end_rel) = bytes[i + 1..].iter().position(|&b| b == b'%')
+            && end_rel > 0
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_under_system_root(path: &str) -> bool {
+    let norm = path.trim().trim_matches('"').replace('/', "\\").to_ascii_lowercase();
+    let sys_root = expand_env_strings("%SystemRoot%")
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    let candidates = [sys_root, r"c:\windows".to_string()];
+    candidates.iter().any(|root| {
+        !root.is_empty() && !root.contains('%') && (norm == *root || norm.starts_with(&format!("{root}\\")))
+    })
+}
+
+fn resolve_com_dll_path(raw: &str) -> (String, bool) {
+    let expanded = expand_env_strings(raw);
+    if has_unexpanded_env_var(&expanded) {
+        return (expanded, true);
+    }
+    if expanded.contains('\\') || expanded.contains('/') {
+        let p = Path::new(&expanded);
+        return (expanded.clone(), p.exists());
+    }
+    let sys32 = system32_directory();
+    if sys32.join(&expanded).exists() {
+        return (expanded, true);
+    }
+    if let Some(win_dir) = sys32.parent()
+        && win_dir.join("SysWOW64").join(&expanded).exists()
+    {
+        return (expanded, true);
+    }
+    // Conservatively treat bare DLL names as existing so system/PATH-resolved COM servers are never purged as orphans.
+    (expanded, true)
+}
+
+fn snapshot_reg_key_json(key: &RegKey, depth: usize) -> Sys2RustResult<serde_json::Value> {
+    if depth > 16 {
+        return Err(Sys2RustError::InvalidArgument(
+            "COM CLSID registry tree exceeded maximum backup depth".to_string(),
+        ));
+    }
+    let mut values = serde_json::Map::new();
+    for item in key.enum_values() {
+        let (name, val) = item.map_err(|e| map_reg_err("RegEnumValue(COM backup)", e))?;
+        let hex_bytes = val.bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        values.insert(
+            name,
+            serde_json::json!({
+                "type": format!("{:?}", val.vtype),
+                "bytes_hex": hex_bytes,
+            }),
+        );
+    }
+    let mut subkeys = serde_json::Map::new();
+    for sub in key.enum_keys() {
+        let sub_name = sub.map_err(|e| map_reg_err("RegEnumKey(COM backup)", e))?;
+        let sub_key = key
+            .open_subkey(&sub_name)
+            .map_err(|e| map_reg_err("RegOpenKey(COM backup)", e))?;
+        subkeys.insert(sub_name, snapshot_reg_key_json(&sub_key, depth + 1)?);
+    }
+    Ok(serde_json::json!({
+        "values": values,
+        "subkeys": subkeys,
+    }))
+}
+
+fn export_com_orphan_backup(clsids: &RegKey, matched_clsids: &[String]) -> Sys2RustResult<PathBuf> {
+    let mut entries = serde_json::Map::new();
+    for clsid in matched_clsids {
+        let key = clsids
+            .open_subkey(clsid)
+            .map_err(|e| map_reg_err("RegOpenKey(HKCR\\CLSID backup)", e))?;
+        entries.insert(clsid.clone(), snapshot_reg_key_json(&key, 0)?);
+    }
+    let payload = serde_json::to_vec_pretty(&serde_json::json!({
+        "hive": "HKEY_CLASSES_ROOT\\CLSID",
+        "exported_utc": Utc::now().to_rfc3339(),
+        "entries": entries,
+    }))
+    .map_err(|e| Sys2RustError::InvalidArgument(format!("failed to serialize COM backup: {e}")))?;
+
+    let base_dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for attempt in 0u32..64 {
+        let candidate = base_dir.join(format!("sys2rust-com-backup-{pid}-{nanos}-{attempt}.json"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                std::io::Write::write_all(&mut file, &payload).map_err(Sys2RustError::Io)?;
+                file.sync_all().map_err(Sys2RustError::Io)?;
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(Sys2RustError::Io(e)),
+        }
+    }
+    Err(Sys2RustError::InvalidArgument(
+        "failed to create unique COM backup export file".to_string(),
+    ))
 }
 
 fn query_file_ver(path: &str) -> (String, String, String, String, String, String) {
@@ -702,7 +845,7 @@ impl ShellBackend for LiveWin32ShellBackend {
                         .open_subkey("TypeLib")
                         .and_then(|k| k.get_value::<String, _>(""))
                         .unwrap_or_default();
-                    let exists = Path::new(&dll).exists() || !dll.contains('\\');
+                    let (_, exists) = resolve_com_dll_path(&dll);
                     out.push(ComRegItem {
                         dll_path: dll,
                         clsid_count: 1,
@@ -1379,10 +1522,21 @@ impl ShellBackend for LiveWin32ShellBackend {
                 && let Ok(inproc) = ck.open_subkey("InprocServer32")
             {
                 let dll: String = inproc.get_value("").unwrap_or_default();
-                if dll.eq_ignore_ascii_case(dll_path) {
-                    if Path::new(&dll).exists() || !dll.contains('\\') {
+                let (expanded, exists) = resolve_com_dll_path(&dll);
+                if dll.eq_ignore_ascii_case(dll_path) || expanded.eq_ignore_ascii_case(dll_path) {
+                    if has_unexpanded_env_var(&expanded) {
                         return Err(Sys2RustError::InvalidArgument(format!(
-                            "COM target '{dll}' exists or is not an orphaned path"
+                            "COM target '{dll}' contains unexpanded environment variables and cannot be auto-cleaned"
+                        )));
+                    }
+                    if is_under_system_root(&expanded) {
+                        return Err(Sys2RustError::InvalidArgument(format!(
+                            "COM target '{expanded}' resides under SystemRoot and cannot be auto-cleaned"
+                        )));
+                    }
+                    if exists || (!expanded.contains('\\') && !expanded.contains('/')) {
+                        return Err(Sys2RustError::InvalidArgument(format!(
+                            "COM target '{expanded}' exists or is not an orphaned path"
                         )));
                     }
                     matched_clsids.push(clsid);
@@ -1394,6 +1548,7 @@ impl ShellBackend for LiveWin32ShellBackend {
                 "orphaned COM registration for '{dll_path}'"
             )));
         }
+        let backup_path = export_com_orphan_backup(&clsids, &matched_clsids)?;
         let clsids_rw = hkcr
             .open_subkey_with_flags("CLSID", KEY_READ | KEY_WRITE)
             .map_err(|e| map_reg_err("RegOpenKey(HKCR\\CLSID write)", e))?;
@@ -1403,8 +1558,9 @@ impl ShellBackend for LiveWin32ShellBackend {
                 .map_err(|e| map_reg_err("RegDeleteTree(HKCR\\CLSID)", e))?;
         }
         Ok(format!(
-            "cleaned {} orphaned COM registration(s) for '{dll_path}'",
-            matched_clsids.len()
+            "cleaned {} orphaned COM registration(s) for '{dll_path}' (backup: {})",
+            matched_clsids.len(),
+            backup_path.display()
         ))
     }
 
@@ -1701,20 +1857,54 @@ impl ShellBackend for LiveWin32ShellBackend {
                     }
                 }
                 "Temp" => {
+                    use std::os::windows::fs::MetadataExt;
+                    use std::time::{Duration, SystemTime};
+                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                    let cutoff = SystemTime::now().checked_sub(Duration::from_secs(24 * 60 * 60));
                     let temp_dir = std::env::temp_dir();
-                    for dent in std::fs::read_dir(&temp_dir)?.flatten() {
+                    for entry in std::fs::read_dir(&temp_dir)? {
+                        let dent = match entry {
+                            Ok(d) => d,
+                            Err(e) => {
+                                tracing::warn!(error = %e, "temp directory entry enumeration error");
+                                skipped += 1;
+                                continue;
+                            }
+                        };
                         let p = dent.path();
-                        if let Ok(meta) = dent.metadata() {
-                            if meta.is_file() {
-                                match std::fs::remove_file(&p) {
-                                    Ok(()) => deleted += 1,
-                                    Err(_) => skipped += 1,
-                                }
-                            } else if meta.is_dir() {
-                                match std::fs::remove_dir(&p) {
-                                    Ok(()) => deleted += 1,
-                                    Err(_) => skipped += 1,
-                                }
+                        let meta = match std::fs::symlink_metadata(&p) {
+                            Ok(m) => m,
+                            Err(_) => {
+                                skipped += 1;
+                                continue;
+                            }
+                        };
+                        if meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                        {
+                            skipped += 1;
+                            continue;
+                        }
+                        let is_marker = p
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("lock") || e.eq_ignore_ascii_case("pid"));
+                        let is_old = match (cutoff, meta.modified()) {
+                            (Some(limit), Ok(mtime)) => mtime <= limit,
+                            _ => false,
+                        };
+                        if is_marker || !is_old {
+                            skipped += 1;
+                            continue;
+                        }
+                        if meta.is_file() {
+                            match std::fs::remove_file(&p) {
+                                Ok(()) => deleted += 1,
+                                Err(_) => skipped += 1,
+                            }
+                        } else if meta.is_dir() {
+                            match std::fs::remove_dir(&p) {
+                                Ok(()) => deleted += 1,
+                                Err(_) => skipped += 1,
                             }
                         }
                     }
@@ -1724,8 +1914,36 @@ impl ShellBackend for LiveWin32ShellBackend {
         }
 
         Ok(format!(
-            "cleaned categories [{}]: deleted={deleted}, skipped={skipped}",
+            "cleaned categories [{}]: deleted={deleted}, skipped={skipped} (Temp age-gated >24h, non-restorable)",
             canonical.join(", ")
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn com_orphan_env_and_system_root_guards() {
+        assert!(has_unexpanded_env_var(r"%SystemRoot%\System32\shell32.dll"));
+        assert!(has_unexpanded_env_var(r"%CUSTOM_MISSING%\foo.dll"));
+        assert!(!has_unexpanded_env_var(r"C:\Apps\missing.dll"));
+        assert!(!has_unexpanded_env_var(r"C:\Apps\100%.dll"));
+
+        let expanded = expand_env_strings(r"%SystemRoot%\System32\kernel32.dll");
+        assert!(
+            !has_unexpanded_env_var(&expanded),
+            "expected SystemRoot expanded, got {expanded}"
+        );
+        assert!(is_under_system_root(&expanded));
+        assert!(is_under_system_root(r"C:\Windows\System32\shell32.dll"));
+        assert!(!is_under_system_root(r"C:\Program Files\Example\app.dll"));
+
+        let (_, exists) = resolve_com_dll_path(r"%SystemRoot%\System32\kernel32.dll");
+        assert!(exists, "live SystemRoot DLL must never be flagged as orphaned");
+
+        let (_, bare_exists) = resolve_com_dll_path("nonexistent_bare_name_12345.dll");
+        assert!(bare_exists, "bare DLL name must conservatively be treated as existing");
     }
 }

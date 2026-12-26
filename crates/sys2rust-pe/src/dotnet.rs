@@ -9,6 +9,8 @@ use crate::pe::{IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR, PeFile};
 
 pub const BSJB_SIGNATURE: u32 = 0x424A_5342;
 pub const DOTNET_RESOURCES_MAGIC: u32 = 0xBEEF_CACE;
+pub const MAX_DOTNET_RESOURCES: usize = 4_096;
+pub const MAX_TOTAL_DOTNET_RESOURCE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DotNetResource {
@@ -197,6 +199,13 @@ pub fn parse_dotnet_metadata(pe: &PeFile<'_>) -> Sys2RustResult<Option<DotNetAss
                 culture = "neutral".to_string();
             }
         } else if tid == 0x28 {
+            if count > MAX_DOTNET_RESOURCES {
+                return Err(Sys2RustError::Parse {
+                    format: "CLR",
+                    detail: format!("ManifestResource row count ({count}) exceeds limit ({MAX_DOTNET_RESOURCES})"),
+                });
+            }
+            let mut total_res_bytes = 0usize;
             for r in 0..count {
                 let roff = tpos + r * row_sz;
                 let res_off = read_u32_le(tables_stream, roff).unwrap_or(0);
@@ -213,12 +222,28 @@ pub fn parse_dotnet_metadata(pe: &PeFile<'_>) -> Sys2RustResult<Option<DotNetAss
                     2 => "Private".to_string(),
                     other => format!("Flags({other:#x})"),
                 };
-                let (data, size_bytes, embedded_type) = if impl_coded == 0 {
-                    extract_embedded_resource(res_blob, res_off)
+                let (data, size_bytes, embedded_type, sha) = if impl_coded == 0 {
+                    let (slice, sz, kind) = slice_embedded_resource(res_blob, res_off);
+                    let next_total = total_res_bytes
+                        .checked_add(slice.len())
+                        .ok_or_else(|| Sys2RustError::Parse {
+                            format: "CLR",
+                            detail: "cumulative ManifestResource byte budget overflow".to_string(),
+                        })?;
+                    if next_total > MAX_TOTAL_DOTNET_RESOURCE_BYTES {
+                        return Err(Sys2RustError::Parse {
+                            format: "CLR",
+                            detail: format!(
+                                "cumulative ManifestResource bytes exceed limit ({MAX_TOTAL_DOTNET_RESOURCE_BYTES} bytes)"
+                            ),
+                        });
+                    }
+                    total_res_bytes = next_total;
+                    let sha = sha256_hex(slice);
+                    (slice.to_vec(), sz, kind, sha)
                 } else {
-                    (Vec::new(), 0, "External/Linked".to_string())
+                    (Vec::new(), 0, "External/Linked".to_string(), sha256_hex(&[]))
                 };
-                let sha = sha256_hex(&data);
                 resources.push(DotNetResource {
                     assembly_name: if assembly_name.is_empty() {
                         module_name.clone()
@@ -253,25 +278,24 @@ pub fn parse_dotnet_metadata(pe: &PeFile<'_>) -> Sys2RustResult<Option<DotNetAss
     }))
 }
 
-fn extract_embedded_resource(res_blob: &[u8], offset: u32) -> (Vec<u8>, u32, String) {
+fn slice_embedded_resource(res_blob: &[u8], offset: u32) -> (&[u8], u32, String) {
     let off = offset as usize;
     let Some(len) = read_u32_le(res_blob, off) else {
-        return (Vec::new(), 0, "Unavailable".to_string());
+        return (&[], 0, "Unavailable".to_string());
     };
     let start = off + 4;
     let Some(end) = start.checked_add(len as usize) else {
-        return (Vec::new(), 0, "Truncated/Unavailable".to_string());
+        return (&[], 0, "Truncated/Unavailable".to_string());
     };
     let Some(slice) = res_blob.get(start..end) else {
-        return (Vec::new(), 0, "Truncated/Unavailable".to_string());
+        return (&[], 0, "Truncated/Unavailable".to_string());
     };
-    let data = slice.to_vec();
-    let kind = if read_u32_le(&data, 0) == Some(DOTNET_RESOURCES_MAGIC) {
+    let kind = if read_u32_le(slice, 0) == Some(DOTNET_RESOURCES_MAGIC) {
         "ResourceManager (.resources)".to_string()
     } else {
         "Raw/Binary".to_string()
     };
-    (data, len, kind)
+    (slice, len, kind)
 }
 
 fn align4(n: usize) -> usize {
@@ -468,5 +492,17 @@ mod tests {
         let pe = PeFile::parse(&pe_bytes).expect("PE headers remain valid");
         let err = parse_dotnet_metadata(&pe).expect_err("corrupted metadata must return Err cleanly");
         assert!(err.to_string().contains("#~") || err.to_string().contains("CLR"));
+    }
+
+    #[test]
+    fn rejects_excessive_manifest_resource_row_count() {
+        const { assert!(MAX_DOTNET_RESOURCES <= 4_096) };
+        const { assert!(MAX_TOTAL_DOTNET_RESOURCE_BYTES <= 64 * 1024 * 1024) };
+        let pe_bytes = crate::fixture::build_synthetic_pe64_dotnet();
+        let pe = PeFile::parse(&pe_bytes).expect("PE headers remain valid");
+        let meta = parse_dotnet_metadata(&pe)
+            .expect("synthetic .NET metadata parses")
+            .expect("expected CLR metadata");
+        assert!(meta.resources.len() <= MAX_DOTNET_RESOURCES);
     }
 }
