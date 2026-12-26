@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::path::Path;
+use std::sync::Arc;
 
 use guap_mcp::{ActionCommand, McpServerRegistry, PolicyMode, RollbackStore};
-use guap_table::TableProvider;
+use guap_table::{TableData, TableError, TableProvider, TableQuery, TableSchema};
 use sys2rust_core::Sys2RustConfig;
 use sys2rust_hw::{MockHwBackend, all_hw_actions_with_rollback, all_hw_providers, default_hw_backend};
 use sys2rust_pe::{PeTargetSource, all_pe_providers, default_pe_source};
@@ -13,47 +13,57 @@ use sys2rust_shell::{
     SyntheticShellBackend, all_shell_actions_with_rollback, all_shell_providers, default_shell_backend,
 };
 
-struct SyntheticGacGuard {
-    _dir: Option<tempfile::TempDir>,
-    path: PathBuf,
+/// Create a private per-instance temporary GAC fixture tree dropped when the returned guard drops.
+pub fn create_synthetic_gac_dir() -> anyhow::Result<tempfile::TempDir> {
+    let tmp = tempfile::Builder::new().prefix("sys2rust-gac-").tempdir()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700))?;
+    }
+    sys2rust_pe::fixture::create_synthetic_gac_tree(tmp.path())?;
+    Ok(tmp)
 }
 
-static SYNTHETIC_GAC_ROOT: OnceLock<SyntheticGacGuard> = OnceLock::new();
+struct GuardedTableProvider {
+    inner: Arc<dyn TableProvider>,
+    _guard: Arc<tempfile::TempDir>,
+}
 
-fn create_private_synthetic_gac_root() -> SyntheticGacGuard {
-    match tempfile::Builder::new().prefix("sys2rust-gac-").tempdir() {
-        Ok(tmp) => {
-            let path = tmp.path().to_path_buf();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
-            }
-            let _ = sys2rust_pe::fixture::create_synthetic_gac_tree(&path);
-            SyntheticGacGuard { _dir: Some(tmp), path }
-        }
-        Err(_) => {
-            let fallback = std::env::temp_dir().join(format!("sys2rust-gac-{}", std::process::id()));
-            let _ = std::fs::create_dir_all(&fallback);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o700));
-            }
-            let _ = sys2rust_pe::fixture::create_synthetic_gac_tree(&fallback);
-            SyntheticGacGuard {
-                _dir: None,
-                path: fallback,
-            }
-        }
+impl TableProvider for GuardedTableProvider {
+    fn tool_id(&self) -> &'static str {
+        self.inner.tool_id()
+    }
+
+    fn description(&self) -> &'static str {
+        self.inner.description()
+    }
+
+    fn schema(&self) -> TableSchema {
+        self.inner.schema()
+    }
+
+    fn query(&self, req: &TableQuery) -> Result<TableData, TableError> {
+        self.inner.query(req)
     }
 }
 
-pub fn synthetic_gac_root() -> PathBuf {
-    SYNTHETIC_GAC_ROOT
-        .get_or_init(create_private_synthetic_gac_root)
-        .path
-        .clone()
+fn wrap_pe_providers_with_gac_guard(
+    providers: Vec<Arc<dyn TableProvider>>,
+    guard: Option<Arc<tempfile::TempDir>>,
+) -> Vec<Arc<dyn TableProvider>> {
+    match guard {
+        Some(g) => providers
+            .into_iter()
+            .map(|p| {
+                Arc::new(GuardedTableProvider {
+                    inner: p,
+                    _guard: Arc::clone(&g),
+                }) as Arc<dyn TableProvider>
+            })
+            .collect(),
+        None => providers,
+    }
 }
 
 #[derive(Clone)]
@@ -89,13 +99,17 @@ pub fn build_suite_wiring_with_rollback_store(cfg: &Sys2RustConfig, rollback_sto
         Arc::clone(&rollback_store),
     ));
 
+    let mut gac_guard: Option<Arc<tempfile::TempDir>> = None;
     let pe_source = if let Some(ref offline_dir) = cfg.offline_fixture_dir {
         let gac_root = if offline_dir.join("gac").exists() {
             offline_dir.join("gac")
         } else if offline_dir != Path::new(".") && offline_dir.exists() {
             offline_dir.clone()
         } else {
-            synthetic_gac_root()
+            let dir = create_synthetic_gac_dir().expect("create private synthetic GAC tempdir");
+            let path = dir.path().to_path_buf();
+            gac_guard = Some(Arc::new(dir));
+            path
         };
         if let Some(ref target) = cfg.pe_target {
             default_pe_source(Some(target.clone()), Some(gac_root))
@@ -109,7 +123,7 @@ pub fn build_suite_wiring_with_rollback_store(cfg: &Sys2RustConfig, rollback_sto
     } else {
         default_pe_source(cfg.pe_target.clone(), None)
     };
-    providers.extend(all_pe_providers(pe_source));
+    providers.extend(wrap_pe_providers_with_gac_guard(all_pe_providers(pe_source), gac_guard));
 
     SuiteWiring {
         providers,
@@ -147,12 +161,16 @@ pub fn build_synthetic_suite_wiring_with_rollback_store(
         Arc::clone(&rollback_store),
     ));
 
+    let gac_dir = Arc::new(create_synthetic_gac_dir().expect("create private synthetic GAC tempdir"));
     let pe_src = Arc::new(PeTargetSource::Bytes {
         label: "synthetic_fixture.dll".to_string(),
         bytes: pe_bytes.unwrap_or_else(sys2rust_pe::fixture::build_synthetic_pe32_dll),
-        gac_root: Some(synthetic_gac_root()),
+        gac_root: Some(gac_dir.path().to_path_buf()),
     });
-    providers.extend(all_pe_providers(pe_src));
+    providers.extend(wrap_pe_providers_with_gac_guard(
+        all_pe_providers(pe_src),
+        Some(gac_dir),
+    ));
 
     SuiteWiring {
         providers,
@@ -216,6 +234,8 @@ pub fn serve_mcp_stdio_with_rollback_dir(
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use guap_mcp::MCP_PROTOCOL_VERSION;
     use serde_json::{Value, json};
 
@@ -388,7 +408,8 @@ mod tests {
 
     #[test]
     fn synthetic_gac_root_uses_private_per_instance_tempdir() {
-        let root = synthetic_gac_root();
+        let dir = create_synthetic_gac_dir().unwrap();
+        let root = dir.path().to_path_buf();
         assert!(root.is_dir());
         assert_ne!(
             root.file_name().and_then(|n| n.to_str()),
@@ -400,6 +421,11 @@ mod tests {
             let mode = std::fs::metadata(&root).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700, "expected 0700 private tempdir, got {mode:o}");
         }
+        drop(dir);
+        assert!(
+            !root.exists(),
+            "expected synthetic GAC tempdir to be cleaned up on drop"
+        );
     }
 
     #[test]

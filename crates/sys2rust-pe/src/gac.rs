@@ -28,6 +28,8 @@ pub fn default_gac_roots() -> Vec<PathBuf> {
     vec![windir.join("Microsoft.NET").join("assembly"), windir.join("assembly")]
 }
 
+const MAX_GAC_ASSEMBLY_BYTES: u64 = 256 * 1024 * 1024;
+
 pub fn scan_gac_roots(roots: &[PathBuf]) -> Sys2RustResult<Vec<GacAssemblyEntry>> {
     let mut entries = Vec::new();
     for root in roots {
@@ -35,7 +37,7 @@ pub fn scan_gac_roots(roots: &[PathBuf]) -> Sys2RustResult<Vec<GacAssemblyEntry>
             continue;
         }
         for dent in WalkDir::new(root).min_depth(2).max_depth(5).into_iter().flatten() {
-            if !dent.file_type().is_file() {
+            if dent.file_type().is_symlink() || !dent.file_type().is_file() {
                 continue;
             }
             let path = dent.path();
@@ -52,7 +54,10 @@ pub fn scan_gac_roots(roots: &[PathBuf]) -> Sys2RustResult<Vec<GacAssemblyEntry>
 }
 
 fn parse_gac_file_entry(path: &Path) -> Option<GacAssemblyEntry> {
-    let meta = fs::metadata(path).ok()?;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
     let modified_time = meta.modified().ok().map(DateTime::<Utc>::from);
     let file_size = meta.len();
 
@@ -84,7 +89,8 @@ fn parse_gac_file_entry(path: &Path) -> Option<GacAssemblyEntry> {
         path.file_stem()?.to_string_lossy().to_string()
     };
 
-    if let Ok(bytes) = fs::read(path)
+    if file_size <= MAX_GAC_ASSEMBLY_BYTES
+        && let Ok(bytes) = fs::read(path)
         && let Ok(pe) = PeFile::parse(&bytes)
         && let Ok(Some(dn)) = parse_dotnet_metadata(&pe)
     {

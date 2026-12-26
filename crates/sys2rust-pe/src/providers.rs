@@ -31,6 +31,10 @@ pub enum PeTargetSource {
     },
 }
 
+const MAX_PE_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_DIR_PE_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_DIR_PE_FILES: usize = 256;
+
 impl PeTargetSource {
     fn resolve_files(&self) -> Result<Vec<(String, Vec<u8>)>, TableError> {
         match self {
@@ -45,21 +49,50 @@ impl PeTargetSource {
                     return Err(Sys2RustError::NotFound(path.display().to_string()).into());
                 }
                 if path.is_file() {
+                    let meta = fs::symlink_metadata(path).map_err(Sys2RustError::Io)?;
+                    if meta.file_type().is_symlink() {
+                        return Err(Sys2RustError::InvalidArgument(format!(
+                            "refusing to follow symlink PE target '{}'",
+                            path.display()
+                        ))
+                        .into());
+                    }
+                    if meta.len() > MAX_PE_FILE_BYTES {
+                        return Err(Sys2RustError::InvalidArgument(format!(
+                            "PE target '{}' exceeds max allowed size ({MAX_PE_FILE_BYTES} bytes)",
+                            path.display()
+                        ))
+                        .into());
+                    }
                     let bytes = fs::read(path).map_err(Sys2RustError::Io)?;
                     Ok(vec![(path.display().to_string(), bytes)])
                 } else {
                     let mut out = Vec::new();
+                    let mut total_bytes = 0u64;
                     for dent in walkdir::WalkDir::new(path).max_depth(3).into_iter().flatten() {
-                        if !dent.file_type().is_file() {
+                        if out.len() >= MAX_DIR_PE_FILES {
+                            break;
+                        }
+                        if dent.file_type().is_symlink() || !dent.file_type().is_file() {
                             continue;
                         }
                         let p = dent.path();
                         let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
-                        if matches!(
+                        if !matches!(
                             ext.to_ascii_lowercase().as_str(),
                             "exe" | "dll" | "sys" | "ocx" | "cpl" | "scr"
-                        ) && let Ok(bytes) = fs::read(p)
-                        {
+                        ) {
+                            continue;
+                        }
+                        let Ok(meta) = dent.metadata() else {
+                            continue;
+                        };
+                        let len = meta.len();
+                        if len > MAX_PE_FILE_BYTES || total_bytes.saturating_add(len) > MAX_DIR_PE_TOTAL_BYTES {
+                            continue;
+                        }
+                        if let Ok(bytes) = fs::read(p) {
+                            total_bytes = total_bytes.saturating_add(bytes.len() as u64);
                             out.push((p.display().to_string(), bytes));
                         }
                     }
