@@ -1,0 +1,58 @@
+name: Bug Report
+description: Report a bug, crash, parser issue, or policy gate problem in sys2rust
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Concise description of the bug.
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Affected Surface
+      options:
+        - CLI (`sys2rust`)
+        - Win32 GUI (`sys2rust-win32`)
+        - Iced GUI (`sys2rust-iced`)
+        - MCP Server (`sys2rust-mcp`)
+        - PE/.NET Parser (`sys2rust-pe`)
+        - Process/ETW (`sys2rust-proc`)
+        - Hardware/Firmware (`sys2rust-hw`)
+        - Shell/Registry (`sys2rust-shell`)
+        - Reports/Exports (`sys2rust-report`)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version / Release Tag
+      placeholder: e.g. 2026.12.20-d4ab or commit SHA
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11 (x86_64)
+        - Windows 10 (x86_64)
+        - Windows Server (x86_64)
+        - Linux (x86_64)
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Include the exact command line or JSON-RPC payload (redact private paths or secrets).
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Behavior
+    validations:
+      required: true

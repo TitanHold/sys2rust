@@ -1,0 +1,24 @@
+name: Feature Request
+description: Propose a new diagnostic tool, export format, or improvement for sys2rust
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What workflow or diagnostic gap would this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the CLI, GUI, MCP, or parser behavior you would like. Note that sys2rust strictly excludes DLL injection, API hooking, and credential extraction.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+    validations:
+      required: false

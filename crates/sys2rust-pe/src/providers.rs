@@ -1,5 +1,6 @@
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use guap_table::{
@@ -31,9 +32,69 @@ pub enum PeTargetSource {
     },
 }
 
-const MAX_PE_FILE_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_PE_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_DIR_PE_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_DIR_PE_FILES: usize = 256;
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+/// Read a regular, non-symlink file strictly bounded to `max_bytes`.
+pub fn read_regular_file_bounded(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, Sys2RustError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            Sys2RustError::NotFound(path.display().to_string())
+        } else {
+            Sys2RustError::Io(e)
+        }
+    })?;
+    if is_symlink_or_reparse(&meta) {
+        return Err(Sys2RustError::InvalidArgument(format!(
+            "refusing to follow symlink or reparse point {label} '{}'",
+            path.display()
+        )));
+    }
+    if !meta.file_type().is_file() {
+        return Err(Sys2RustError::InvalidArgument(format!(
+            "{label} '{}' is not a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > max_bytes {
+        return Err(Sys2RustError::InvalidArgument(format!(
+            "{label} '{}' exceeds max allowed size ({max_bytes} bytes)",
+            path.display()
+        )));
+    }
+    let file = File::open(path).map_err(Sys2RustError::Io)?;
+    let opened_meta = file.metadata().map_err(Sys2RustError::Io)?;
+    if is_symlink_or_reparse(&opened_meta) || !opened_meta.file_type().is_file() {
+        return Err(Sys2RustError::InvalidArgument(format!(
+            "{label} '{}' changed to a non-regular file during open",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::new();
+    let limit = max_bytes.saturating_add(1);
+    file.take(limit).read_to_end(&mut bytes).map_err(Sys2RustError::Io)?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err(Sys2RustError::InvalidArgument(format!(
+            "{label} '{}' exceeded max allowed size ({max_bytes} bytes) while reading",
+            path.display()
+        )));
+    }
+    Ok(bytes)
+}
 
 impl PeTargetSource {
     fn resolve_files(&self) -> Result<Vec<(String, Vec<u8>)>, TableError> {
@@ -45,28 +106,24 @@ impl PeTargetSource {
                         Sys2RustError::InvalidArgument("no PE target file or directory specified".to_string()).into(),
                     );
                 };
-                if !path.exists() {
-                    return Err(Sys2RustError::NotFound(path.display().to_string()).into());
+                let meta = fs::symlink_metadata(path).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        TableError::from(Sys2RustError::NotFound(path.display().to_string()))
+                    } else {
+                        TableError::from(Sys2RustError::Io(e))
+                    }
+                })?;
+                if is_symlink_or_reparse(&meta) {
+                    return Err(Sys2RustError::InvalidArgument(format!(
+                        "refusing to follow symlink or reparse point PE target '{}'",
+                        path.display()
+                    ))
+                    .into());
                 }
-                if path.is_file() {
-                    let meta = fs::symlink_metadata(path).map_err(Sys2RustError::Io)?;
-                    if meta.file_type().is_symlink() {
-                        return Err(Sys2RustError::InvalidArgument(format!(
-                            "refusing to follow symlink PE target '{}'",
-                            path.display()
-                        ))
-                        .into());
-                    }
-                    if meta.len() > MAX_PE_FILE_BYTES {
-                        return Err(Sys2RustError::InvalidArgument(format!(
-                            "PE target '{}' exceeds max allowed size ({MAX_PE_FILE_BYTES} bytes)",
-                            path.display()
-                        ))
-                        .into());
-                    }
-                    let bytes = fs::read(path).map_err(Sys2RustError::Io)?;
+                if meta.file_type().is_file() {
+                    let bytes = read_regular_file_bounded(path, MAX_PE_FILE_BYTES, "PE target")?;
                     Ok(vec![(path.display().to_string(), bytes)])
-                } else {
+                } else if meta.file_type().is_dir() {
                     let mut out = Vec::new();
                     let mut total_bytes = 0u64;
                     for dent in walkdir::WalkDir::new(path).max_depth(3).into_iter().flatten() {
@@ -84,19 +141,23 @@ impl PeTargetSource {
                         ) {
                             continue;
                         }
-                        let Ok(meta) = dent.metadata() else {
-                            continue;
-                        };
-                        let len = meta.len();
-                        if len > MAX_PE_FILE_BYTES || total_bytes.saturating_add(len) > MAX_DIR_PE_TOTAL_BYTES {
-                            continue;
+                        let remaining = MAX_DIR_PE_TOTAL_BYTES.saturating_sub(total_bytes);
+                        let cap = MAX_PE_FILE_BYTES.min(remaining);
+                        if cap == 0 {
+                            break;
                         }
-                        if let Ok(bytes) = fs::read(p) {
+                        if let Ok(bytes) = read_regular_file_bounded(p, cap, "PE target") {
                             total_bytes = total_bytes.saturating_add(bytes.len() as u64);
                             out.push((p.display().to_string(), bytes));
                         }
                     }
                     Ok(out)
+                } else {
+                    Err(Sys2RustError::InvalidArgument(format!(
+                        "PE target '{}' is neither a regular file nor a directory",
+                        path.display()
+                    ))
+                    .into())
                 }
             }
         }
@@ -728,5 +789,34 @@ mod tests {
         assert_eq!(meta.resources[0].size_bytes, 0);
         assert_eq!(meta.resources[0].embedded_type, "Truncated/Unavailable");
         assert!(meta.resources[0].data.is_empty());
+    }
+
+    #[test]
+    fn bounded_file_reader_enforces_size_limit_and_rejects_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("sample.bin");
+        fs::write(&file, vec![0x42u8; 64]).unwrap();
+
+        assert_eq!(read_regular_file_bounded(&file, 64, "test").unwrap().len(), 64);
+        assert!(read_regular_file_bounded(&file, 63, "test").is_err());
+        assert!(read_regular_file_bounded(tmp.path(), 1024, "test").is_err());
+        assert!(read_regular_file_bounded(&tmp.path().join("missing.bin"), 1024, "test").is_err());
+
+        #[cfg(unix)]
+        {
+            let link_file = tmp.path().join("link.bin");
+            std::os::unix::fs::symlink(&file, &link_file).unwrap();
+            assert!(read_regular_file_bounded(&link_file, 1024, "test").is_err());
+
+            let real_dir = tmp.path().join("real_dir");
+            fs::create_dir_all(&real_dir).unwrap();
+            let link_dir = tmp.path().join("link_dir");
+            std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+            let src = PeTargetSource::FileOrDir {
+                target: Some(link_dir),
+                gac_root: None,
+            };
+            assert!(src.resolve_files().is_err());
+        }
     }
 }

@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Active Alpha releases follow GUAP Policy G10 Git tags (latest tagged release: `2026.12.15-a062`).
+Active Alpha releases follow GUAP Policy G10 Git tags (latest tagged release: `2026.12.20-d4ab`).
 
 | Version | Supported |
 | :--- | :--- |
