@@ -8,6 +8,7 @@ use walkdir::WalkDir;
 
 use crate::dotnet::parse_dotnet_metadata;
 use crate::pe::PeFile;
+use crate::providers::read_regular_file_bounded;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GacAssemblyEntry {
@@ -90,7 +91,8 @@ fn parse_gac_file_entry(path: &Path) -> Option<GacAssemblyEntry> {
     };
 
     if file_size <= MAX_GAC_ASSEMBLY_BYTES
-        && let Ok(bytes) = fs::read(path)
+        && meta.file_type().is_file()
+        && let Ok(bytes) = read_regular_file_bounded(path, MAX_GAC_ASSEMBLY_BYTES, "GAC assembly")
         && let Ok(pe) = PeFile::parse(&bytes)
         && let Ok(Some(dn)) = parse_dotnet_metadata(&pe)
     {

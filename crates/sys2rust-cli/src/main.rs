@@ -380,10 +380,17 @@ fn maybe_extract_pe(sub: &PeSub, target: &Path) -> Result<()> {
     let Some(out_dir) = &sub.target_args().extract_dir else {
         return Ok(());
     };
-    if !target.is_file() {
-        bail!("--extract-dir requires --path to point to a single PE file");
-    }
-    let bytes = std::fs::read(target).with_context(|| format!("reading {}", target.display()))?;
+    let bytes = sys2rust_pe::providers::read_regular_file_bounded(
+        target,
+        sys2rust_pe::providers::MAX_PE_FILE_BYTES,
+        "PE target",
+    )
+    .with_context(|| {
+        format!(
+            "--extract-dir requires --path to point to a regular, non-symlink PE file: {}",
+            target.display()
+        )
+    })?;
     let pe = PeFile::parse(&bytes)?;
     match sub {
         PeSub::Resources(_) => {

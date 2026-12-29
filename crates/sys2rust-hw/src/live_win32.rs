@@ -763,13 +763,31 @@ impl HwBackend for LiveHwBackend {
         }
 
         // Fallback: Pure-Rust roxmltree scan of %WINDIR%\System32\Tasks
+        const MAX_TASK_XML_BYTES: u64 = 4 * 1024 * 1024;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
         let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
         let tasks_root = Path::new(&windir).join("System32").join("Tasks");
         if tasks_root.exists() {
+            use std::io::Read;
+            use std::os::windows::fs::MetadataExt;
             for entry in std::fs::read_dir(&tasks_root).into_iter().flatten().flatten() {
                 let p = entry.path();
-                if p.is_file()
-                    && let Ok(bytes) = std::fs::read(&p)
+                let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink()
+                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                    || !meta.file_type().is_file()
+                    || meta.len() > MAX_TASK_XML_BYTES
+                {
+                    continue;
+                }
+                let Ok(file) = std::fs::File::open(&p) else {
+                    continue;
+                };
+                let mut bytes = Vec::new();
+                if file.take(MAX_TASK_XML_BYTES + 1).read_to_end(&mut bytes).is_ok()
+                    && (bytes.len() as u64) <= MAX_TASK_XML_BYTES
                     && let Some(name) = p.file_name().and_then(|n| n.to_str())
                     && let Ok(t) = parse_task_scheduler_xml(r"\", name, &bytes)
                 {

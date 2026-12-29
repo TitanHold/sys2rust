@@ -67,6 +67,8 @@ pub fn reassemble_icons(source_file: &str, entries: &[ResourceEntry]) -> Vec<Ico
     groups
 }
 
+const MAX_TOTAL_ICON_BYTES: usize = 64 * 1024 * 1024;
+
 fn build_ico_or_cur(
     source_file: &str,
     group_entry: &ResourceEntry,
@@ -104,6 +106,7 @@ fn build_ico_or_cur(
     }
 
     let mut slices = Vec::with_capacity(max_entries);
+    let mut cumulative_bytes = 0usize;
     for i in 0..max_entries {
         let off = 6 + i * 14;
         let width = buf[off];
@@ -127,6 +130,16 @@ fn build_ico_or_cur(
                 .copied()?
         };
 
+        let slice_len = if is_cursor && raw_payload.len() >= 4 {
+            raw_payload.len() - 4
+        } else {
+            raw_payload.len()
+        };
+        cumulative_bytes = cumulative_bytes.checked_add(slice_len)?;
+        if cumulative_bytes > MAX_TOTAL_ICON_BYTES {
+            return None;
+        }
+
         let (field1, field2, payload) = if is_cursor && raw_payload.len() >= 4 {
             let hx = read_u16_le(raw_payload, 0).unwrap_or(0);
             let hy = read_u16_le(raw_payload, 2).unwrap_or(0);
@@ -148,9 +161,11 @@ fn build_ico_or_cur(
         });
     }
 
-    let header_size = 6usize + slices.len() * 16;
-    let total_payload: usize = slices.iter().map(|s| s.payload.len()).sum();
-    let mut ico = Vec::with_capacity(header_size + total_payload);
+    let header_size = 6usize.checked_add(slices.len().checked_mul(16)?)?;
+    let total_payload: usize = slices
+        .iter()
+        .try_fold(0usize, |acc, s| acc.checked_add(s.payload.len()))?;
+    let mut ico = Vec::with_capacity(header_size.checked_add(total_payload)?);
     ico.extend_from_slice(&0u16.to_le_bytes());
     ico.extend_from_slice(&(if is_cursor { 2u16 } else { 1u16 }).to_le_bytes());
     ico.extend_from_slice(&(slices.len() as u16).to_le_bytes());
@@ -228,4 +243,48 @@ pub fn extract_icons(groups: &[IconGroupEntry], out_dir: &Path) -> Sys2RustResul
         written.push(path);
     }
     Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reassemble_icons_rejects_aliased_payload_amplification() {
+        // 1 MiB single RT_ICON referenced 65 times = 65 MiB > MAX_TOTAL_ICON_BYTES (64 MiB)
+        let icon_bytes = vec![0u8; 1024 * 1024];
+        let mut grp = vec![0u8, 0, 1, 0, 65, 0];
+        for _ in 0..65 {
+            grp.extend_from_slice(&[16, 16, 0, 0, 1, 0, 32, 0, 0, 0, 0x10, 0, 1, 0]);
+        }
+        let entries = vec![
+            ResourceEntry {
+                type_id: ResourceId::Numeric(3),
+                resource_type: "RT_ICON".to_string(),
+                name_id: ResourceId::Numeric(1),
+                resource_name_or_id: "#1".to_string(),
+                language_id: 1033,
+                rva: 0x1000,
+                file_offset: Some(0x200),
+                size_bytes: icon_bytes.len() as u32,
+                detected_mime: "image/x-icon".to_string(),
+                sha256: String::new(),
+                data: icon_bytes,
+            },
+            ResourceEntry {
+                type_id: ResourceId::Numeric(14),
+                resource_type: "RT_GROUP_ICON".to_string(),
+                name_id: ResourceId::Numeric(100),
+                resource_name_or_id: "#100".to_string(),
+                language_id: 1033,
+                rva: 0x2000,
+                file_offset: Some(0x400),
+                size_bytes: grp.len() as u32,
+                detected_mime: "image/x-icon".to_string(),
+                sha256: String::new(),
+                data: grp,
+            },
+        ];
+        assert!(reassemble_icons("bomb.dll", &entries).is_empty());
+    }
 }

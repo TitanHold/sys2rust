@@ -27,7 +27,7 @@ Ready-to-submit **WinGet** & **Linux Homebrew** manifests live in [`packaging/`]
 
 **`sys2rust`** is a 100% pure-Rust 48-tool Windows process/ETW, hardware/SMBIOS/ACPI firmware, shell/registry extension, and PE32/PE32+/ECMA-335 `.NET` inspection suite built on [`guap-kit`](https://github.com/TitanHold/guap-kit):
 1. **`sys2rust-win32`** (**WinSafe `0.0.29`**) — Native zero-GPU Win32 virtual list console (`LVS_OWNERDATA`, ComCtl v6, Per-Monitor DPI v2).
-2. **`sys2rust-iced`** (**Iced `0.14`**) — Cross-platform retained-mode GUI (`wgpu` + `tiny-skia` CPU fallback).
+2. **`sys2rust-iced`** (**Iced `0.14`**) — Cross-platform retained-mode GUI (pure-Rust `tiny-skia` software renderer).
 3. **`sys2rust`** — Unified `clap 4.6` CLI (`proc`, `hw`, `shell`, `pe`, `mcp`, `gui`, `action`, `list`, `diag`) with `--offline` fixtures, `GuapQuery` filtering, and `guap-export` Merkle custody reports.
 4. **`sys2rust-mcp`** — Policy-gated JSON-RPC 2.0 (`2024-11-05`) `stdio` MCP server exposing **70 tools** (**48** read-only `TableProvider`s + **22** policy-gated mutating `ActionCommand`s), with pre-execution JSON Schema validation, `capabilities.experimental.guapRollback = true`, **16** compensating `guap/rollback` handlers (**6** irreversible actions fail closed), and `--rollback-dir <PATH>` snapshot persistence.
 

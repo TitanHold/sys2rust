@@ -1,27 +1,9 @@
 version: 2
 updates:
-  - package-ecosystem: "cargo"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 5
-    groups:
-      rustcrypto:
-        patterns:
-          - "sha1"
-          - "sha2"
-          - "md-5"
-          - "hmac"
-          - "pbkdf2"
-          - "aes"
-          - "aes-gcm"
-          - "cbc"
-          - "digest"
-      cargo-minor-and-patch:
-        update-types:
-          - "minor"
-          - "patch"
-
+  # NOTE: The `cargo` ecosystem block is intentionally omitted because this workspace
+  # depends on sibling path crates (`../guap-kit/crates/*`) that Dependabot cannot
+  # resolve (`path_dependencies_not_reachable`). Rust dependency advisories, licenses,
+  # bans, and sources are checked weekly via `cargo-deny` in `.github/workflows/ci.yml`.
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
