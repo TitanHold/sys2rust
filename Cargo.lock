@@ -3334,12 +3334,10 @@ dependencies = [
 name = "sys2rust-report"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "guap-export",
  "guap-table",
  "serde",
  "serde_json",
- "sys2rust-core",
  "tempfile",
  "thiserror 2.0.21",
 ]
@@ -3360,7 +3358,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
- "walkdir",
  "windows",
  "winreg",
 ]

@@ -20,11 +20,7 @@ rust-version = "1.92"
 license = "Apache-2.0"
 repository = "https://github.com/TitanHold/sys2rust"
 homepage = "https://guap.ca/sys2rust/"
-documentation = "https://guap.ca/sys2rust/"
 authors = ["Sys2Rust Contributors", "GUAP Contributors"]
-description = "48-tool Windows process/ETW, hardware/SMBIOS/ACPI, shell/registry, and pure-Rust PE32/PE32+/.NET inspection suite with dual Win32/Iced GUIs, CLI, and MCP server"
-keywords = ["windows", "process", "etw", "pe", "sysinternals", "mcp"]
-categories = ["command-line-utilities", "os::windows-apis", "development-tools"]
 
 [workspace.dependencies]
 guap-table = { path = "../guap-kit/crates/guap-table" }
@@ -46,22 +42,15 @@ thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 chrono = { version = "0.4", features = ["serde"] }
-regex = "1.13"
 sha2 = "0.11"
 hex = "0.4"
-csv = "1.4"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 clap = { version = "4.6", features = ["derive"] }
-winsafe = { version = "0.0.29", features = ["gui", "shell"] }
-iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "web-colors", "tokio", "linux-theme-detection", "x11", "wayland"] }
 windows = "0.62"
 winreg = "0.56"
 roxmltree = "0.20"
-quick-xml = "0.41"
 dirs = "7.0"
-rfd = "0.18"
-arboard = "3.7"
 ctrlc = "3.5"
 tempfile = "3.27"
 walkdir = "2.5"

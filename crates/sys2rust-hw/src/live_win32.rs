@@ -1193,9 +1193,10 @@ impl HwBackend for LiveHwBackend {
         }
 
         // 3. SYSTEM.INI [drivers32]
+        const MAX_SYSTEM_INI_BYTES: u64 = 1024 * 1024;
         let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
         let sys_ini = Path::new(&windir).join("system.ini");
-        if let Ok(text) = std::fs::read_to_string(sys_ini) {
+        if let Ok(text) = sys2rust_core::read_regular_text_bounded(&sys_ini, MAX_SYSTEM_INI_BYTES) {
             out.extend(parse_system_ini_drivers32(&text));
         }
 
@@ -1676,9 +1677,10 @@ impl HwBackend for LiveHwBackend {
         }
 
         // SYSTEM.INI [drivers32] fallback
+        const MAX_SYSTEM_INI_BYTES: u64 = 1024 * 1024;
         let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
         let sys_ini = Path::new(&windir).join("system.ini");
-        if let Ok(content) = std::fs::read_to_string(&sys_ini) {
+        if let Ok(content) = sys2rust_core::read_regular_text_bounded(&sys_ini, MAX_SYSTEM_INI_BYTES) {
             let mut in_section = false;
             let mut changed = false;
             let mut lines_out = Vec::new();
@@ -1706,6 +1708,7 @@ impl HwBackend for LiveHwBackend {
                 lines_out.push(raw.to_string());
             }
             if changed {
+                sys2rust_core::ensure_regular_non_symlink(&sys_ini)?;
                 let updated = format!("{}\r\n", lines_out.join("\r\n"));
                 std::fs::write(&sys_ini, updated).map_err(|e| map_reg_io_error("Write(system.ini)", e))?;
                 return Ok(format!("{verb}d system.ini codec '{codec_id}'"));
