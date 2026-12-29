@@ -660,6 +660,12 @@ impl ShellBackend for SyntheticShellBackend {
     }
 
     fn set_env_var(&self, scope: &str, name: &str, value: &str, dry_run: bool) -> Sys2RustResult<String> {
+        let name = crate::parsers::validate_registry_segment(name, "environment variable name")?;
+        if name.contains('=') {
+            return Err(Sys2RustError::InvalidArgument(
+                "invalid environment variable name: '=' is forbidden".to_string(),
+            ));
+        }
         if !scope.eq_ignore_ascii_case("User") && !scope.eq_ignore_ascii_case("System") {
             return Err(Sys2RustError::InvalidArgument(format!(
                 "unknown env scope '{scope}'; expected User or System"
@@ -709,12 +715,13 @@ impl ShellBackend for SyntheticShellBackend {
     }
 
     fn restore_desktop_icons(&self, profile: &str, dry_run: bool) -> Sys2RustResult<String> {
+        const MAX_DESKTOP_PROFILE_BYTES: u64 = 1024 * 1024;
         let profile_path = resolve_desktop_profile_path(profile)?;
         let mut st = self.state.lock().unwrap();
         let target_icons = if let Some(preset) = st.desktop_profiles.get(&profile.to_ascii_lowercase()) {
             preset.clone()
-        } else if profile_path.is_file() {
-            let text = std::fs::read_to_string(&profile_path)?;
+        } else if std::fs::symlink_metadata(&profile_path).is_ok() {
+            let text = sys2rust_core::read_regular_text_bounded(&profile_path, MAX_DESKTOP_PROFILE_BYTES)?;
             parse_desktop_icons_ini(&text)
         } else {
             st.desktop_icons.clone()
@@ -800,5 +807,48 @@ impl ShellBackend for SyntheticShellBackend {
             removed_items,
             categories.join(", ")
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::ShellBackend;
+
+    #[test]
+    fn set_env_var_rejects_invalid_names() {
+        let backend = SyntheticShellBackend::new();
+        for bad in ["", "bad\\name", "bad/name", "../escape", "bad=name", "bad\0name"] {
+            let err = backend.set_env_var("User", bad, "val", true).unwrap_err();
+            assert!(
+                matches!(err, Sys2RustError::InvalidArgument(_)),
+                "expected InvalidArgument for {bad:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_regular_text_bounded_rejects_oversized_and_symlink_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.ini");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(1024 * 1024 + 1).unwrap();
+        drop(f);
+        assert!(matches!(
+            sys2rust_core::read_regular_text_bounded(&big, 1024 * 1024),
+            Err(Sys2RustError::InvalidArgument(_))
+        ));
+
+        #[cfg(unix)]
+        {
+            let real = dir.path().join("real.ini");
+            std::fs::write(&real, "[Icons]\n").unwrap();
+            let link = dir.path().join("link.ini");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(matches!(
+                sys2rust_core::read_regular_text_bounded(&link, 1024 * 1024),
+                Err(Sys2RustError::InvalidArgument(_))
+            ));
+        }
     }
 }

@@ -1648,6 +1648,12 @@ impl ShellBackend for LiveWin32ShellBackend {
     }
 
     fn set_env_var(&self, scope: &str, name: &str, value: &str, dry_run: bool) -> Sys2RustResult<String> {
+        let name = validate_registry_segment(name, "environment variable name")?;
+        if name.contains('=') {
+            return Err(Sys2RustError::InvalidArgument(
+                "invalid environment variable name: '=' is forbidden".to_string(),
+            ));
+        }
         let (hive, path) = if scope.eq_ignore_ascii_case("User") {
             (HKEY_CURRENT_USER, "Environment")
         } else if scope.eq_ignore_ascii_case("System") {
@@ -1701,6 +1707,7 @@ impl ShellBackend for LiveWin32ShellBackend {
     }
 
     fn restore_desktop_icons(&self, profile: &str, dry_run: bool) -> Sys2RustResult<String> {
+        const MAX_DESKTOP_PROFILE_BYTES: u64 = 1024 * 1024;
         let profile_path = resolve_desktop_profile_path(profile)?;
         if dry_run {
             return Ok(format!(
@@ -1709,14 +1716,7 @@ impl ShellBackend for LiveWin32ShellBackend {
                 profile_path.display()
             ));
         }
-        if !profile_path.is_file() {
-            return Err(Sys2RustError::NotFound(format!(
-                "desktop icon profile '{}' not found at '{}'",
-                profile,
-                profile_path.display()
-            )));
-        }
-        let ini_text = std::fs::read_to_string(&profile_path)?;
+        let ini_text = sys2rust_core::read_regular_text_bounded(&profile_path, MAX_DESKTOP_PROFILE_BYTES)?;
         let icons = parse_desktop_icons_ini(&ini_text);
         if icons.is_empty() {
             return Err(Sys2RustError::Parse {
