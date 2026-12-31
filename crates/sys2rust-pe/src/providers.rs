@@ -222,7 +222,8 @@ impl TableProvider for PeExportsProvider {
                 let rva_bytes = exp.rva.to_be_bytes().to_vec();
                 let off_cell = exp
                     .file_offset
-                    .map(|o| CellValue::Hex((o as u32).to_be_bytes().to_vec()))
+                    .and_then(|o| u32::try_from(o).ok())
+                    .map(|o| CellValue::Hex(o.to_be_bytes().to_vec()))
                     .unwrap_or(CellValue::Null);
                 let fwd_cell = exp.forwarded_to.clone().map(CellValue::Text).unwrap_or(CellValue::Null);
                 let row = Row::new(
@@ -729,7 +730,7 @@ mod tests {
             language_id: lang,
             rva: 0x3000,
             file_offset: Some(0xA00),
-            size_bytes: data.len() as u32,
+            size_bytes: u32::try_from(data.len()).unwrap_or(u32::MAX),
             detected_mime: crate::resources::detect_resource_mime(&type_id, data).to_string(),
             sha256: sys2rust_core::binary::sha256_hex(data),
             data: data.to_vec(),

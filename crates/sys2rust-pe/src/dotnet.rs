@@ -327,7 +327,10 @@ fn tbl_idx_size(tid: usize, counts: &[u32; 64]) -> usize {
 }
 
 fn coded_index_size(tids: &[usize], counts: &[u32; 64]) -> usize {
-    let bits = (tids.len() as u32).next_power_of_two().trailing_zeros();
+    let bits = u32::try_from(tids.len())
+        .unwrap_or(u32::MAX)
+        .next_power_of_two()
+        .trailing_zeros();
     let threshold = 1u32 << (16 - bits);
     let max_rows = tids
         .iter()

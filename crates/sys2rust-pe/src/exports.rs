@@ -73,7 +73,7 @@ pub fn parse_exports(pe: &PeFile<'_>) -> Sys2RustResult<Vec<ExportEntry>> {
         if func_rva == 0 {
             continue;
         }
-        let ordinal = base.saturating_add(idx as u32);
+        let ordinal = base.saturating_add(u32::try_from(idx).unwrap_or(u32::MAX));
         let function_name = ordinal_to_name
             .get(&idx)
             .cloned()

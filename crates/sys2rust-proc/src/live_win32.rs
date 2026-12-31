@@ -8,7 +8,8 @@ use chrono::{DateTime, Utc};
 use sys2rust_core::binary::{
     decode_utf16le_nul, encode_hex_lower, filetime_to_datetime, read_i32_le, read_u32_le, read_u64_le,
 };
-use sys2rust_core::{AlignedBuf, Sys2RustConfig, Sys2RustError, Sys2RustResult, enable_se_debug_privilege};
+use sys2rust_core::{AlignedBuf, Sys2RustConfig, Sys2RustError, Sys2RustResult};
+use sys2rust_os::{AlignedBufFfiExt, enable_se_debug_privilege};
 use windows::Wdk::Foundation::{NtQueryObject, OBJECT_INFORMATION_CLASS, ObjectTypeInformation};
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS};
 use windows::Wdk::System::Threading::{
@@ -136,162 +137,187 @@ fn filetime_to_u64(ft: FILETIME) -> u64 {
 
 fn query_process_image_path(handle: HANDLE) -> String {
     let mut buf = [0u16; 1024];
-    let mut len = buf.len() as u32;
-    // SAFETY: `handle` is an open process handle and `buf` is a writable 1024-u16 stack array matching `len`.
-    unsafe {
-        if QueryFullProcessImageNameW(handle, PROCESS_NAME_FORMAT(0), PWSTR(buf.as_mut_ptr()), &mut len).is_ok() {
-            String::from_utf16_lossy(&buf[..len as usize])
-        } else {
-            String::new()
-        }
+    let mut len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+    // SAFETY: `handle` is an open process handle and `buf` is a writable 1024-`u16` stack array matching `len`.
+    let ok =
+        unsafe { QueryFullProcessImageNameW(handle, PROCESS_NAME_FORMAT(0), PWSTR(buf.as_mut_ptr()), &raw mut len) }
+            .is_ok();
+    if ok {
+        String::from_utf16_lossy(&buf[..len as usize])
+    } else {
+        String::new()
     }
 }
 
 fn query_process_cmdline(handle: HANDLE) -> String {
-    // SAFETY: Queries `ProcessCommandLineInformation` into an 8-byte aligned `AlignedBuf` and validates interior `UNICODE_STRING.Buffer` bounds via `offset_of_ptr_within`.
-    unsafe {
-        let mut needed = 0u32;
-        let _ = NtQueryInformationProcess(
+    let mut needed = 0u32;
+    // SAFETY: Sizing query passes null buffer for `ProcessCommandLineInformation`.
+    let _ = unsafe {
+        NtQueryInformationProcess(
             handle,
             ProcessCommandLineInformation,
             std::ptr::null_mut(),
             0,
-            &mut needed,
-        );
-        if needed == 0 || needed > 65_536 {
-            return String::new();
-        }
-        let mut buf = AlignedBuf::zeroed(needed as usize);
-        let mut returned = 0u32;
-        let status = NtQueryInformationProcess(
+            &raw mut needed,
+        )
+    };
+    if needed == 0 || needed > 65_536 {
+        return String::new();
+    }
+    let mut buf = AlignedBuf::zeroed(needed as usize);
+    let mut returned = 0u32;
+    // SAFETY: `handle` is an open process handle and `buf` is 8-byte aligned with `needed` bytes.
+    let status = unsafe {
+        NtQueryInformationProcess(
             handle,
             ProcessCommandLineInformation,
             buf.as_mut_ptr().cast(),
             needed,
-            &mut returned,
-        );
-        if status.0 < 0 {
-            return String::new();
-        }
-        let valid_len = if returned > 0 {
-            (returned as usize).min(buf.byte_len())
-        } else {
-            buf.byte_len()
-        };
-        let Some(us) = buf.as_ref_with_len::<UnicodeString>(valid_len) else {
-            return String::new();
-        };
-        let byte_len = usize::from(us.length);
-        if us.buffer == 0 || byte_len == 0 {
-            return String::new();
-        }
-        if let Some(off) = buf.offset_of_ptr_within(us.buffer, byte_len, valid_len) {
-            decode_utf16le_nul(&buf.as_bytes()[off..off + byte_len])
-        } else {
-            String::new()
-        }
+            &raw mut returned,
+        )
+    };
+    if status.0 < 0 {
+        return String::new();
+    }
+    let valid_len = if returned > 0 {
+        (returned as usize).min(buf.byte_len())
+    } else {
+        buf.byte_len()
+    };
+    // SAFETY: `NtQueryInformationProcess` initialized `UnicodeString` at offset 0 within `valid_len`.
+    let Some(us) = (unsafe { buf.as_ref_with_len::<UnicodeString>(valid_len) }) else {
+        return String::new();
+    };
+    let byte_len = usize::from(us.length);
+    if us.buffer == 0 || byte_len == 0 {
+        return String::new();
+    }
+    if let Some(off) = buf.offset_of_ptr_within(us.buffer, byte_len, valid_len) {
+        decode_utf16le_nul(&buf.as_bytes()[off..off + byte_len])
+    } else {
+        String::new()
     }
 }
 
 fn query_process_user_and_il(handle: HANDLE) -> (String, String) {
-    // SAFETY: Opens `handle`'s token read-only, queries `TokenUser` and `TokenIntegrityLevel` into `AlignedBuf`, validates SID pointers, and closes `tok` on drop.
-    unsafe {
-        let mut tok_raw = HANDLE::default();
-        if OpenProcessToken(handle, TOKEN_QUERY, &mut tok_raw).is_err() {
-            return ("<access denied>".to_string(), "Unknown".to_string());
-        }
-        let tok = OwnedHandleGuard(tok_raw);
+    let mut tok_raw = HANDLE::default();
+    // SAFETY: `handle` is an open process handle and `tok_raw` receives an owned token handle.
+    if unsafe { OpenProcessToken(handle, TOKEN_QUERY, &raw mut tok_raw) }.is_err() {
+        return ("<access denied>".to_string(), "Unknown".to_string());
+    }
+    let tok = OwnedHandleGuard(tok_raw);
 
-        let mut user_str = String::new();
-        let mut len = 0u32;
-        let _ = GetTokenInformation(tok.0, TokenUser, None, 0, &mut len);
-        if len as usize >= size_of::<TOKEN_USER>() {
-            let mut buf = AlignedBuf::zeroed(len as usize);
-            let mut ret_len = 0u32;
-            if GetTokenInformation(tok.0, TokenUser, Some(buf.as_mut_ptr().cast()), len, &mut ret_len).is_ok() {
-                let valid_len = (ret_len as usize).min(buf.byte_len());
-                if let Some(tu) = buf.as_ref_with_len::<TOKEN_USER>(valid_len) {
-                    let mut name = [0u16; 128];
-                    let mut name_len = name.len() as u32;
-                    let mut domain = [0u16; 128];
-                    let mut dom_len = domain.len() as u32;
-                    let mut use_kind = SID_NAME_USE::default();
-                    if LookupAccountSidW(
+    let mut user_str = String::new();
+    let mut len = 0u32;
+    // SAFETY: `tok.0` is an open token handle; sizing call passes `None`.
+    let _ = unsafe { GetTokenInformation(tok.0, TokenUser, None, 0, &raw mut len) };
+    if len as usize >= size_of::<TOKEN_USER>() {
+        let mut buf = AlignedBuf::zeroed(len as usize);
+        let mut ret_len = 0u32;
+        // SAFETY: `tok.0` is open and `buf` is 8-byte aligned with `len` writable bytes.
+        let tok_ok =
+            unsafe { GetTokenInformation(tok.0, TokenUser, Some(buf.as_mut_ptr().cast()), len, &raw mut ret_len) }
+                .is_ok();
+        if tok_ok {
+            let valid_len = (ret_len as usize).min(buf.byte_len());
+            // SAFETY: `GetTokenInformation` initialized `TOKEN_USER` within `valid_len`.
+            if let Some(tu) = unsafe { buf.as_ref_with_len::<TOKEN_USER>(valid_len) } {
+                let mut name = [0u16; 128];
+                let mut name_len = u32::try_from(name.len()).unwrap_or(u32::MAX);
+                let mut domain = [0u16; 128];
+                let mut dom_len = u32::try_from(domain.len()).unwrap_or(u32::MAX);
+                let mut use_kind = SID_NAME_USE::default();
+                // SAFETY: `tu.User.Sid` points into `buf` and `name`/`domain` match `name_len`/`dom_len`.
+                let lookup_ok = unsafe {
+                    LookupAccountSidW(
                         None,
                         tu.User.Sid,
                         Some(PWSTR(name.as_mut_ptr())),
-                        &mut name_len,
+                        &raw mut name_len,
                         Some(PWSTR(domain.as_mut_ptr())),
-                        &mut dom_len,
-                        &mut use_kind,
+                        &raw mut dom_len,
+                        &raw mut use_kind,
                     )
-                    .is_ok()
-                    {
-                        let d = String::from_utf16_lossy(&domain[..(dom_len as usize).min(domain.len())]);
-                        let n = String::from_utf16_lossy(&name[..(name_len as usize).min(name.len())]);
-                        user_str = if d.is_empty() { n } else { format!("{d}\\{n}") };
-                    }
+                }
+                .is_ok();
+                if lookup_ok {
+                    let d = String::from_utf16_lossy(&domain[..(dom_len as usize).min(domain.len())]);
+                    let n = String::from_utf16_lossy(&name[..(name_len as usize).min(name.len())]);
+                    user_str = if d.is_empty() { n } else { format!("{d}\\{n}") };
                 }
             }
         }
+    }
 
-        let mut il_str = "Unknown".to_string();
-        let mut il_len = 0u32;
-        let _ = GetTokenInformation(tok.0, TokenIntegrityLevel, None, 0, &mut il_len);
-        if il_len as usize >= size_of::<windows::Win32::Security::SID_AND_ATTRIBUTES>() {
-            let mut buf = AlignedBuf::zeroed(il_len as usize);
-            let mut ret_il_len = 0u32;
-            if GetTokenInformation(
+    let mut il_str = "Unknown".to_string();
+    let mut il_len = 0u32;
+    // SAFETY: `tok.0` is an open token handle; sizing call passes `None`.
+    let _ = unsafe { GetTokenInformation(tok.0, TokenIntegrityLevel, None, 0, &raw mut il_len) };
+    if il_len as usize >= size_of::<windows::Win32::Security::SID_AND_ATTRIBUTES>() {
+        let mut buf = AlignedBuf::zeroed(il_len as usize);
+        let mut ret_il_len = 0u32;
+        // SAFETY: `tok.0` is open and `buf` is 8-byte aligned with `il_len` writable bytes.
+        let il_ok = unsafe {
+            GetTokenInformation(
                 tok.0,
                 TokenIntegrityLevel,
                 Some(buf.as_mut_ptr().cast()),
                 il_len,
-                &mut ret_il_len,
+                &raw mut ret_il_len,
             )
-            .is_ok()
+        }
+        .is_ok();
+        if il_ok {
+            let valid_len = (ret_il_len as usize).min(buf.byte_len());
+            // SAFETY: `GetTokenInformation` initialized `SID_AND_ATTRIBUTES` within `valid_len`.
+            let maybe_sa = unsafe { buf.as_ref_with_len::<windows::Win32::Security::SID_AND_ATTRIBUTES>(valid_len) };
+            if let Some(sa) = maybe_sa
+                && !sa.Sid.0.is_null()
             {
-                let valid_len = (ret_il_len as usize).min(buf.byte_len());
-                if let Some(sa) = buf.as_ref_with_len::<windows::Win32::Security::SID_AND_ATTRIBUTES>(valid_len)
-                    && !sa.Sid.0.is_null()
-                {
-                    let cnt_ptr = GetSidSubAuthorityCount(sa.Sid);
-                    if !cnt_ptr.is_null() && *cnt_ptr > 0 {
-                        let rid = *GetSidSubAuthority(sa.Sid, u32::from(*cnt_ptr - 1));
-                        il_str = match rid {
-                            0x0000 => "Untrusted",
-                            0x1000 => "Low",
-                            0x2000 => "Medium",
-                            0x3000 => "High",
-                            0x4000 => "System",
-                            _ => "Protected",
-                        }
-                        .to_string();
+                // SAFETY: `sa.Sid` is a non-null Windows SID returned in `buf`.
+                let cnt_ptr = unsafe { GetSidSubAuthorityCount(sa.Sid) };
+                // SAFETY: `cnt_ptr` is non-null and points to the SID sub-authority count byte.
+                let cnt = if cnt_ptr.is_null() { 0 } else { unsafe { *cnt_ptr } };
+                if cnt > 0 {
+                    // SAFETY: `sa.Sid` is valid and `cnt - 1` is a valid sub-authority index.
+                    let rid_ptr = unsafe { GetSidSubAuthority(sa.Sid, u32::from(cnt - 1)) };
+                    // SAFETY: `rid_ptr` points to the sub-authority `u32` inside `sa.Sid`.
+                    let rid = unsafe { *rid_ptr };
+                    il_str = match rid {
+                        0x0000 => "Untrusted",
+                        0x1000 => "Low",
+                        0x2000 => "Medium",
+                        0x3000 => "High",
+                        0x4000 => "System",
+                        _ => "Protected",
                     }
+                    .to_string();
                 }
             }
         }
-
-        (user_str, il_str)
     }
+
+    (user_str, il_str)
 }
 
 fn process_name_map() -> BTreeMap<u32, (String, u32, u32)> {
     let mut map = BTreeMap::new();
-    // SAFETY: Enumerates Toolhelp32 process snapshot with `PROCESSENTRY32W.dwSize` initialized and closes `snap` on drop.
-    unsafe {
-        let Ok(snap_raw) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return map;
-        };
-        let snap = OwnedHandleGuard(snap_raw);
-        let mut pe: PROCESSENTRY32W = zeroed();
-        pe.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-        if Process32FirstW(snap.0, &mut pe).is_ok() {
-            loop {
-                let name = wchar_slice_to_string(&pe.szExeFile);
-                map.insert(pe.th32ProcessID, (name, pe.th32ParentProcessID, pe.cntThreads));
-                if Process32NextW(snap.0, &mut pe).is_err() {
-                    break;
-                }
+    // SAFETY: Enumerates Toolhelp32 process snapshot; closed by `OwnedHandleGuard`.
+    let Ok(snap_raw) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return map;
+    };
+    let snap = OwnedHandleGuard(snap_raw);
+    // SAFETY: `PROCESSENTRY32W` is a plain-old-data C struct valid when zeroed with `dwSize` set.
+    let mut pe: PROCESSENTRY32W = unsafe { zeroed() };
+    pe.dwSize = u32::try_from(size_of::<PROCESSENTRY32W>()).unwrap_or(u32::MAX);
+    // SAFETY: `snap.0` is an open snapshot handle and `pe.dwSize` is initialized.
+    if unsafe { Process32FirstW(snap.0, &raw mut pe) }.is_ok() {
+        loop {
+            let name = wchar_slice_to_string(&pe.szExeFile);
+            map.insert(pe.th32ProcessID, (name, pe.th32ParentProcessID, pe.cntThreads));
+            // SAFETY: `snap.0` and `pe` continue the active Toolhelp32 enumeration.
+            if unsafe { Process32NextW(snap.0, &raw mut pe) }.is_err() {
+                break;
             }
         }
     }
@@ -303,98 +329,109 @@ fn query_file_version_strings(path: &str) -> (String, String, String) {
         return (String::new(), String::new(), String::new());
     }
     let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: Reads PE version info into 8-byte aligned `AlignedBuf` and validates interior `VerQueryValueW` pointers via `read_u16_from_ptr`.
-    unsafe {
-        let mut handle = 0u32;
-        let sz = GetFileVersionInfoSizeW(windows::core::PCWSTR(wide.as_ptr()), Some(&mut handle));
-        if sz == 0 {
-            return (String::new(), String::new(), String::new());
-        }
-        let mut buf = AlignedBuf::zeroed(sz as usize);
-        if GetFileVersionInfoW(
+    let mut handle = 0u32;
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `handle` receives the dummy handle parameter.
+    let sz = unsafe { GetFileVersionInfoSizeW(windows::core::PCWSTR(wide.as_ptr()), Some(&raw mut handle)) };
+    if sz == 0 {
+        return (String::new(), String::new(), String::new());
+    }
+    let mut buf = AlignedBuf::zeroed(sz as usize);
+    // SAFETY: `buf` is sized to `sz` bytes as returned by `GetFileVersionInfoSizeW`.
+    let info_ok = unsafe {
+        GetFileVersionInfoW(
             windows::core::PCWSTR(wide.as_ptr()),
             Some(0),
             sz,
             buf.as_mut_ptr().cast(),
         )
-        .is_err()
-        {
-            return (String::new(), String::new(), String::new());
-        }
+    }
+    .is_ok();
+    if !info_ok {
+        return (String::new(), String::new(), String::new());
+    }
 
-        let mut trans_ptr: *mut c_void = std::ptr::null_mut();
-        let mut trans_len = 0u32;
-        let trans_q: Vec<u16> = "\\VarFileInfo\\Translation\0".encode_utf16().collect();
-        let (lang, cp) = if VerQueryValueW(
+    let mut trans_ptr: *mut c_void = std::ptr::null_mut();
+    let mut trans_len = 0u32;
+    let trans_q: Vec<u16> = "\\VarFileInfo\\Translation\0".encode_utf16().collect();
+    // SAFETY: `buf` holds the version resource block and `trans_q` is NUL-terminated UTF-16.
+    let trans_ok = unsafe {
+        VerQueryValueW(
             buf.as_ptr().cast(),
             windows::core::PCWSTR(trans_q.as_ptr()),
-            &mut trans_ptr,
-            &mut trans_len,
+            &raw mut trans_ptr,
+            &raw mut trans_len,
         )
-        .as_bool()
-            && trans_len >= 4
-            && let Some(pair) = buf.read_u16_from_ptr(trans_ptr, 2)
-        {
-            (pair[0], pair[1])
-        } else {
-            (0x0409, 0x04B0)
-        };
+    }
+    .as_bool();
+    let (lang, cp) = if trans_ok
+        && trans_len >= 4
+        && let Some(pair) = buf.read_u16_from_ptr(trans_ptr, 2)
+    {
+        (pair[0], pair[1])
+    } else {
+        (0x0409, 0x04B0)
+    };
 
-        let fetch = |key: &str| -> String {
-            let sub: Vec<u16> = format!("\\StringFileInfo\\{lang:04x}{cp:04x}\\{key}\0")
-                .encode_utf16()
-                .collect();
-            let mut val_ptr: *mut c_void = std::ptr::null_mut();
-            let mut val_len = 0u32;
-            if VerQueryValueW(
+    let fetch = |key: &str| -> String {
+        let sub: Vec<u16> = format!("\\StringFileInfo\\{lang:04x}{cp:04x}\\{key}\0")
+            .encode_utf16()
+            .collect();
+        let mut val_ptr: *mut c_void = std::ptr::null_mut();
+        let mut val_len = 0u32;
+        // SAFETY: `buf` holds the version resource block and `sub` is NUL-terminated UTF-16.
+        let ok = unsafe {
+            VerQueryValueW(
                 buf.as_ptr().cast(),
                 windows::core::PCWSTR(sub.as_ptr()),
-                &mut val_ptr,
-                &mut val_len,
+                &raw mut val_ptr,
+                &raw mut val_len,
             )
-            .as_bool()
-                && val_len > 0
-                && let Some(units) = buf.read_u16_from_ptr(val_ptr, val_len as usize)
-            {
-                wchar_slice_to_string(&units)
-            } else {
-                String::new()
-            }
-        };
-
-        (fetch("ProductName"), fetch("FileVersion"), fetch("CompanyName"))
-    }
-}
-
-fn query_object_type_name(dup: HANDLE) -> String {
-    // SAFETY: Queries `ObjectTypeInformation` on duplicated handle `dup` into `AlignedBuf` and validates interior `UNICODE_STRING` bounds.
-    unsafe {
-        let mut buf = AlignedBuf::zeroed(512);
-        let mut ret = 0u32;
-        let status = NtQueryObject(
-            Some(dup),
-            ObjectTypeInformation,
-            Some(buf.as_mut_ptr().cast()),
-            buf.byte_len() as u32,
-            Some(&mut ret),
-        );
-        if status.0 < 0 {
-            return String::new();
         }
-        let valid_len = if ret > 0 {
-            (ret as usize).min(buf.byte_len())
-        } else {
-            buf.byte_len()
-        };
-        let Some(us) = buf.as_ref_with_len::<UnicodeString>(valid_len) else {
-            return String::new();
-        };
-        let byte_len = usize::from(us.length);
-        if let Some(off) = buf.offset_of_ptr_within(us.buffer, byte_len, valid_len) {
-            decode_utf16le_nul(&buf.as_bytes()[off..off + byte_len])
+        .as_bool();
+        if ok
+            && val_len > 0
+            && let Some(units) = buf.read_u16_from_ptr(val_ptr, val_len as usize)
+        {
+            wchar_slice_to_string(&units)
         } else {
             String::new()
         }
+    };
+
+    (fetch("ProductName"), fetch("FileVersion"), fetch("CompanyName"))
+}
+
+fn query_object_type_name(dup: HANDLE) -> String {
+    let mut buf = AlignedBuf::zeroed(512);
+    let mut ret = 0u32;
+    let buf_len_u32 = u32::try_from(buf.byte_len()).unwrap_or(u32::MAX);
+    // SAFETY: `dup` is an open duplicated handle and `buf` is 8-byte aligned with `buf_len_u32` bytes.
+    let status = unsafe {
+        NtQueryObject(
+            Some(dup),
+            ObjectTypeInformation,
+            Some(buf.as_mut_ptr().cast()),
+            buf_len_u32,
+            Some(&raw mut ret),
+        )
+    };
+    if status.0 < 0 {
+        return String::new();
+    }
+    let valid_len = if ret > 0 {
+        (ret as usize).min(buf.byte_len())
+    } else {
+        buf.byte_len()
+    };
+    // SAFETY: `NtQueryObject` initialized `UnicodeString` at offset 0 within `valid_len`.
+    let Some(us) = (unsafe { buf.as_ref_with_len::<UnicodeString>(valid_len) }) else {
+        return String::new();
+    };
+    let byte_len = usize::from(us.length);
+    if let Some(off) = buf.offset_of_ptr_within(us.buffer, byte_len, valid_len) {
+        decode_utf16le_nul(&buf.as_bytes()[off..off + byte_len])
+    } else {
+        String::new()
     }
 }
 
@@ -475,30 +512,32 @@ impl Drop for ThreadSuspendGuard {
 fn query_object_name_sync(dup: OwnedHandleGuard) -> Option<String> {
     let _guard = dup;
     let dup = _guard.0;
-    // SAFETY: `dup` is an owned duplicated handle managed by `_guard`; `NtQueryObject` writes into `AlignedBuf` with checked `UNICODE_STRING` offset.
-    unsafe {
-        let mut buf = AlignedBuf::zeroed(2048);
-        let mut ret = 0u32;
-        let status = NtQueryObject(
+    let mut buf = AlignedBuf::zeroed(2048);
+    let mut ret = 0u32;
+    let buf_len_u32 = u32::try_from(buf.byte_len()).unwrap_or(u32::MAX);
+    // SAFETY: `dup` is an open duplicated handle and `buf` is 8-byte aligned with `buf_len_u32` bytes.
+    let status = unsafe {
+        NtQueryObject(
             Some(dup),
             OBJECT_INFORMATION_CLASS(1), // ObjectNameInformation
             Some(buf.as_mut_ptr().cast()),
-            buf.byte_len() as u32,
-            Some(&mut ret),
-        );
-        if status.0 < 0 {
-            return None;
-        }
-        let valid_len = if ret > 0 {
-            (ret as usize).min(buf.byte_len())
-        } else {
-            buf.byte_len()
-        };
-        let us = buf.as_ref_with_len::<UnicodeString>(valid_len)?;
-        let byte_len = usize::from(us.length);
-        let off = buf.offset_of_ptr_within(us.buffer, byte_len, valid_len)?;
-        Some(decode_utf16le_nul(&buf.as_bytes()[off..off + byte_len]))
+            buf_len_u32,
+            Some(&raw mut ret),
+        )
+    };
+    if status.0 < 0 {
+        return None;
     }
+    let valid_len = if ret > 0 {
+        (ret as usize).min(buf.byte_len())
+    } else {
+        buf.byte_len()
+    };
+    // SAFETY: `NtQueryObject` initialized `UnicodeString` at offset 0 within `valid_len`.
+    let us = unsafe { buf.as_ref_with_len::<UnicodeString>(valid_len) }?;
+    let byte_len = usize::from(us.length);
+    let off = buf.offset_of_ptr_within(us.buffer, byte_len, valid_len)?;
+    Some(decode_utf16le_nul(&buf.as_bytes()[off..off + byte_len]))
 }
 
 #[derive(Debug, Clone)]
@@ -567,104 +606,109 @@ unsafe fn extract_tdh_event(
     pid: u32,
     timestamp: DateTime<Utc>,
 ) -> Option<TdhDecodedEvent> {
-    // SAFETY: Queries TDH schema size first, reads `TRACE_EVENT_INFO` into `AlignedBuf`, and bounds-checks every property offset and size.
-    unsafe {
-        let mut info_sz = 0u32;
-        let st = TdhGetEventInformation(rec, None, None, &mut info_sz);
-        if info_sz == 0 || (st != 0 && st != 122) {
-            return None;
-        }
-        let mut buf = AlignedBuf::zeroed(info_sz as usize);
-        let mut out_sz = info_sz;
-        let info_ptr = buf.as_mut_ptr().cast::<TRACE_EVENT_INFO>();
-        if TdhGetEventInformation(rec, None, Some(info_ptr), &mut out_sz) != 0 {
-            return None;
-        }
-        let valid_len = (out_sz as usize).min(buf.byte_len());
-        let info = buf.as_ref_with_len::<TRACE_EVENT_INFO>(valid_len)?;
-        let task_name = read_tdh_string_at(&buf, info.TaskNameOffset, valid_len);
-        let opcode_name = read_tdh_string_at(&buf, info.OpcodeNameOffset, valid_len);
-        let arr_off = std::mem::offset_of!(TRACE_EVENT_INFO, EventPropertyInfoArray);
-        let max_fit = valid_len.saturating_sub(arr_off) / size_of::<EVENT_PROPERTY_INFO>();
-        let count = (info.TopLevelPropertyCount as usize).min(64).min(max_fit);
-        let prop_slice = buf
-            .as_slice_at_with_len::<EVENT_PROPERTY_INFO>(arr_off, count, valid_len)
-            .unwrap_or(&[]);
-        let mut props = BTreeMap::new();
+    let mut info_sz = 0u32;
+    // SAFETY: `rec` is a live `EVENT_RECORD` reference supplied by ETW; sizing query passes `None`.
+    let st = unsafe { TdhGetEventInformation(rec, None, None, &raw mut info_sz) };
+    if info_sz == 0 || (st != 0 && st != 122) {
+        return None;
+    }
+    let mut buf = AlignedBuf::zeroed(info_sz as usize);
+    let mut out_sz = info_sz;
+    let info_ptr = buf.as_mut_ptr().cast::<TRACE_EVENT_INFO>();
+    // SAFETY: `buf` is 8-byte aligned and allocated for `info_sz` bytes.
+    let info_res = unsafe { TdhGetEventInformation(rec, None, Some(info_ptr), &raw mut out_sz) };
+    if info_res != 0 {
+        return None;
+    }
+    let valid_len = (out_sz as usize).min(buf.byte_len());
+    // SAFETY: `TdhGetEventInformation` initialized `TRACE_EVENT_INFO` at offset 0 within `valid_len`.
+    let info = unsafe { buf.as_ref_with_len::<TRACE_EVENT_INFO>(valid_len) }?;
+    let task_name = read_tdh_string_at(&buf, info.TaskNameOffset, valid_len);
+    let opcode_name = read_tdh_string_at(&buf, info.OpcodeNameOffset, valid_len);
+    let arr_off = std::mem::offset_of!(TRACE_EVENT_INFO, EventPropertyInfoArray);
+    let max_fit = valid_len.saturating_sub(arr_off) / size_of::<EVENT_PROPERTY_INFO>();
+    let count = (info.TopLevelPropertyCount as usize).min(64).min(max_fit);
+    // SAFETY: `TdhGetEventInformation` initialized `count` `EVENT_PROPERTY_INFO` items at `arr_off`.
+    let prop_slice =
+        unsafe { buf.as_slice_at_with_len::<EVENT_PROPERTY_INFO>(arr_off, count, valid_len) }.unwrap_or(&[]);
+    let mut props = BTreeMap::new();
 
-        for epi in prop_slice {
-            if (epi.Flags.0 & PropertyStruct.0) != 0 {
-                continue;
-            }
-            let Some(name_wide) = buf.read_utf16_nul_within(epi.NameOffset as usize, valid_len) else {
-                continue;
-            };
-            let name = wchar_slice_to_string(&name_wide);
-            if name.is_empty() {
-                continue;
-            }
-            let desc = PROPERTY_DATA_DESCRIPTOR {
-                PropertyName: name_wide.as_ptr() as u64,
-                ArrayIndex: u32::MAX,
-                Reserved: 0,
-            };
-            let mut prop_sz = 0u32;
-            if TdhGetPropertySize(rec, None, &[desc], &mut prop_sz) != 0 || prop_sz == 0 || prop_sz > 65_536 {
-                continue;
-            }
-            let mut pbuf = vec![0u8; prop_sz as usize];
-            if TdhGetProperty(rec, None, &[desc], &mut pbuf) != 0 {
-                continue;
-            }
-            let in_type = i32::from(epi.Anonymous1.nonStructType.InType);
-            let val = if in_type == TDH_INTYPE_UNICODESTRING.0 {
-                TdhPropValue::Text(decode_utf16le_nul(&pbuf))
-            } else if in_type == TDH_INTYPE_ANSISTRING.0 {
-                let end = pbuf.iter().position(|&b| b == 0).unwrap_or(pbuf.len());
-                TdhPropValue::Text(String::from_utf8_lossy(&pbuf[..end]).to_string())
-            } else if in_type == TDH_INTYPE_UINT8.0 {
-                TdhPropValue::U64(u64::from(*pbuf.first().unwrap_or(&0)))
-            } else if in_type == TDH_INTYPE_INT8.0 {
-                TdhPropValue::I64(i64::from(*pbuf.first().unwrap_or(&0) as i8))
-            } else if in_type == TDH_INTYPE_UINT16.0 && pbuf.len() >= 2 {
-                TdhPropValue::U64(u64::from(u16::from_le_bytes([pbuf[0], pbuf[1]])))
-            } else if in_type == TDH_INTYPE_INT16.0 && pbuf.len() >= 2 {
-                TdhPropValue::I64(i64::from(i16::from_le_bytes([pbuf[0], pbuf[1]])))
-            } else if (in_type == TDH_INTYPE_UINT32.0 || in_type == TDH_INTYPE_HEXINT32.0) && pbuf.len() >= 4 {
-                TdhPropValue::U64(u64::from(read_u32_le(&pbuf, 0).unwrap_or(0)))
-            } else if in_type == TDH_INTYPE_INT32.0 && pbuf.len() >= 4 {
-                TdhPropValue::I64(i64::from(read_i32_le(&pbuf, 0).unwrap_or(0)))
-            } else if (in_type == TDH_INTYPE_UINT64.0
-                || in_type == TDH_INTYPE_HEXINT64.0
-                || in_type == TDH_INTYPE_FILETIME.0)
-                && pbuf.len() >= 8
-            {
+    for epi in prop_slice {
+        if (epi.Flags.0 & PropertyStruct.0) != 0 {
+            continue;
+        }
+        let Some(name_wide) = buf.read_utf16_nul_within(epi.NameOffset as usize, valid_len) else {
+            continue;
+        };
+        let name = wchar_slice_to_string(&name_wide);
+        if name.is_empty() {
+            continue;
+        }
+        let desc = PROPERTY_DATA_DESCRIPTOR {
+            PropertyName: name_wide.as_ptr() as u64,
+            ArrayIndex: u32::MAX,
+            Reserved: 0,
+        };
+        let mut prop_sz = 0u32;
+        // SAFETY: `rec` is valid and `name_wide` is NUL-terminated UTF-16 for `desc.PropertyName`.
+        let sz_rc = unsafe { TdhGetPropertySize(rec, None, &[desc], &raw mut prop_sz) };
+        if sz_rc != 0 || prop_sz == 0 || prop_sz > 65_536 {
+            continue;
+        }
+        let mut pbuf = vec![0u8; prop_sz as usize];
+        // SAFETY: `pbuf` is allocated for `prop_sz` bytes matching `TdhGetPropertySize`.
+        if unsafe { TdhGetProperty(rec, None, &[desc], &mut pbuf) } != 0 {
+            continue;
+        }
+        // SAFETY: Non-struct properties (`PropertyStruct` flag was checked false above) use `nonStructType`.
+        let in_type = i32::from(unsafe { epi.Anonymous1.nonStructType.InType });
+        let val = if in_type == TDH_INTYPE_UNICODESTRING.0 {
+            TdhPropValue::Text(decode_utf16le_nul(&pbuf))
+        } else if in_type == TDH_INTYPE_ANSISTRING.0 {
+            let end = pbuf.iter().position(|&b| b == 0).unwrap_or(pbuf.len());
+            TdhPropValue::Text(String::from_utf8_lossy(&pbuf[..end]).to_string())
+        } else if in_type == TDH_INTYPE_UINT8.0 {
+            TdhPropValue::U64(u64::from(*pbuf.first().unwrap_or(&0)))
+        } else if in_type == TDH_INTYPE_INT8.0 {
+            TdhPropValue::I64(i64::from((*pbuf.first().unwrap_or(&0)).cast_signed()))
+        } else if in_type == TDH_INTYPE_UINT16.0 && pbuf.len() >= 2 {
+            TdhPropValue::U64(u64::from(u16::from_le_bytes([pbuf[0], pbuf[1]])))
+        } else if in_type == TDH_INTYPE_INT16.0 && pbuf.len() >= 2 {
+            TdhPropValue::I64(i64::from(i16::from_le_bytes([pbuf[0], pbuf[1]])))
+        } else if (in_type == TDH_INTYPE_UINT32.0 || in_type == TDH_INTYPE_HEXINT32.0) && pbuf.len() >= 4 {
+            TdhPropValue::U64(u64::from(read_u32_le(&pbuf, 0).unwrap_or(0)))
+        } else if in_type == TDH_INTYPE_INT32.0 && pbuf.len() >= 4 {
+            TdhPropValue::I64(i64::from(read_i32_le(&pbuf, 0).unwrap_or(0)))
+        } else if (in_type == TDH_INTYPE_UINT64.0
+            || in_type == TDH_INTYPE_HEXINT64.0
+            || in_type == TDH_INTYPE_FILETIME.0)
+            && pbuf.len() >= 8
+        {
+            TdhPropValue::U64(read_u64_le(&pbuf, 0).unwrap_or(0))
+        } else if in_type == TDH_INTYPE_INT64.0 && pbuf.len() >= 8 {
+            TdhPropValue::I64(read_u64_le(&pbuf, 0).unwrap_or(0).cast_signed())
+        } else if in_type == TDH_INTYPE_POINTER.0 || in_type == TDH_INTYPE_SIZET.0 {
+            if pbuf.len() >= 8 {
                 TdhPropValue::U64(read_u64_le(&pbuf, 0).unwrap_or(0))
-            } else if in_type == TDH_INTYPE_INT64.0 && pbuf.len() >= 8 {
-                TdhPropValue::I64(read_u64_le(&pbuf, 0).unwrap_or(0) as i64)
-            } else if in_type == TDH_INTYPE_POINTER.0 || in_type == TDH_INTYPE_SIZET.0 {
-                if pbuf.len() >= 8 {
-                    TdhPropValue::U64(read_u64_le(&pbuf, 0).unwrap_or(0))
-                } else if pbuf.len() >= 4 {
-                    TdhPropValue::U64(u64::from(read_u32_le(&pbuf, 0).unwrap_or(0)))
-                } else {
-                    continue;
-                }
+            } else if pbuf.len() >= 4 {
+                TdhPropValue::U64(u64::from(read_u32_le(&pbuf, 0).unwrap_or(0)))
             } else {
                 continue;
-            };
-            props.insert(name, val);
-        }
-
-        Some(TdhDecodedEvent {
-            event_id,
-            pid,
-            timestamp,
-            task_name,
-            opcode_name,
-            props,
-        })
+            }
+        } else {
+            continue;
+        };
+        props.insert(name, val);
     }
+
+    Some(TdhDecodedEvent {
+        event_id,
+        pid,
+        timestamp,
+        task_name,
+        opcode_name,
+        props,
+    })
 }
 
 // SAFETY: ETW `PEVENT_RECORD_CALLBACK` invoked synchronously during `ProcessTrace` while `EtwSessionSink` is alive.
@@ -683,7 +727,7 @@ unsafe extern "system" fn etw_record_callback(record: *mut EVENT_RECORD) {
     let event_id = rec.EventHeader.EventDescriptor.Id;
     let ts_ticks = rec.EventHeader.TimeStamp;
     let timestamp = if ts_ticks > 0 {
-        filetime_to_datetime(ts_ticks as u64).unwrap_or_else(Utc::now)
+        filetime_to_datetime(ts_ticks.cast_unsigned()).unwrap_or_else(Utc::now)
     } else {
         Utc::now()
     };
@@ -731,15 +775,15 @@ unsafe extern "system" fn etw_record_callback(record: *mut EVENT_RECORD) {
 
 fn init_etw_properties(buf: &mut AlignedBuf) -> Option<*mut EVENT_TRACE_PROPERTIES> {
     buf.zero_fill();
-    let total_bytes = buf.capacity_bytes() as u32;
+    let total_bytes = u32::try_from(buf.capacity_bytes()).unwrap_or(u32::MAX);
     // SAFETY: `EVENT_TRACE_PROPERTIES` is a plain-old-data C struct valid when all-zero initialized inside `AlignedBuf`.
     let props = unsafe { buf.as_mut::<EVENT_TRACE_PROPERTIES>()? };
     props.Wnode.BufferSize = total_bytes;
     props.Wnode.Flags = 0x0002_0000; // WNODE_FLAG_TRACED_GUID
     props.Wnode.ClientContext = 1; // QPC
     props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
-    props.LoggerNameOffset = size_of::<EVENT_TRACE_PROPERTIES>() as u32;
-    Some(props as *mut EVENT_TRACE_PROPERTIES)
+    props.LoggerNameOffset = u32::try_from(size_of::<EVENT_TRACE_PROPERTIES>()).unwrap_or(u32::MAX);
+    Some(&raw mut *props)
 }
 
 fn run_etw_capture(
@@ -753,117 +797,146 @@ fn run_etw_capture(
     let mut stop_buf = AlignedBuf::zeroed(prop_size);
     let mut prop_buf = AlignedBuf::zeroed(prop_size);
 
-    // SAFETY: Manages ETW trace lifecycle (`StartTraceW` -> `EnableTraceEx2` -> `OpenTraceW` -> `ProcessTrace` -> `ControlTraceW(STOP)` -> `CloseTrace`), joins the consumer thread before reclaiming `Box::from_raw(sink_ptr)`, and frees `sink_ptr` on every early error path.
-    unsafe {
-        // Ensure stale session with same name is stopped first using a separate buffer so
-        // ControlTraceW(STOP) never corrupts the properties passed to StartTraceW.
-        if let Some(stop_props) = init_etw_properties(&mut stop_buf) {
-            let _ = ControlTraceW(
+    // Ensure stale session with same name is stopped first using a separate buffer so
+    // ControlTraceW(STOP) never corrupts the properties passed to StartTraceW.
+    if let Some(stop_props) = init_etw_properties(&mut stop_buf) {
+        // SAFETY: `stop_props` points into `stop_buf` and `name_w` is NUL-terminated UTF-16.
+        let _ = unsafe {
+            ControlTraceW(
                 CONTROLTRACE_HANDLE::default(),
                 windows::core::PCWSTR(name_w.as_ptr()),
                 stop_props,
                 EVENT_TRACE_CONTROL_STOP,
-            );
-        }
-
-        let Some(start_props) = init_etw_properties(&mut prop_buf) else {
-            drop(Box::from_raw(sink_ptr));
-            return Err(Sys2RustError::SourceUnavailable {
-                source_name: "ETW Real-Time Session",
-                detail: "Failed to initialize aligned EVENT_TRACE_PROPERTIES buffer".to_string(),
-            });
+            )
         };
+    }
 
-        let mut trace_handle = CONTROLTRACE_HANDLE::default();
-        let err = StartTraceW(&mut trace_handle, windows::core::PCWSTR(name_w.as_ptr()), start_props);
-        if err == ERROR_ACCESS_DENIED {
-            drop(Box::from_raw(sink_ptr));
-            return Err(Sys2RustError::PermissionDenied {
-                operation: "StartTraceW",
-                detail: format!("Access denied starting ETW session '{session_name}'"),
-                hint: "Run elevated as Administrator or add the user to 'Performance Log Users'".to_string(),
-            });
-        }
-        if err != WIN32_ERROR(0) {
-            drop(Box::from_raw(sink_ptr));
-            return Err(Sys2RustError::SourceUnavailable {
-                source_name: "ETW Real-Time Session",
-                detail: format!("StartTraceW('{session_name}') returned code {}", err.0),
-            });
-        }
+    let Some(start_props) = init_etw_properties(&mut prop_buf) else {
+        // SAFETY: `sink_ptr` came from `Box::into_raw` and has not been shared with any consumer.
+        unsafe { drop(Box::from_raw(sink_ptr)) };
+        return Err(Sys2RustError::SourceUnavailable {
+            source_name: "ETW Real-Time Session",
+            detail: "Failed to initialize aligned EVENT_TRACE_PROPERTIES buffer".to_string(),
+        });
+    };
 
-        let enable_err = EnableTraceEx2(
+    let mut trace_handle = CONTROLTRACE_HANDLE::default();
+    // SAFETY: `start_props` points into `prop_buf` and `name_w` is NUL-terminated UTF-16.
+    let err = unsafe {
+        StartTraceW(
+            &raw mut trace_handle,
+            windows::core::PCWSTR(name_w.as_ptr()),
+            start_props,
+        )
+    };
+    if err == ERROR_ACCESS_DENIED {
+        // SAFETY: `sink_ptr` came from `Box::into_raw` and no trace session started.
+        unsafe { drop(Box::from_raw(sink_ptr)) };
+        return Err(Sys2RustError::PermissionDenied {
+            operation: "StartTraceW",
+            detail: format!("Access denied starting ETW session '{session_name}'"),
+            hint: "Run elevated as Administrator or add the user to 'Performance Log Users'".to_string(),
+        });
+    }
+    if err != WIN32_ERROR(0) {
+        // SAFETY: `sink_ptr` came from `Box::into_raw` and no trace session started.
+        unsafe { drop(Box::from_raw(sink_ptr)) };
+        return Err(Sys2RustError::SourceUnavailable {
+            source_name: "ETW Real-Time Session",
+            detail: format!("StartTraceW('{session_name}') returned code {}", err.0),
+        });
+    }
+
+    // SAFETY: `trace_handle` is an active ETW session handle and `provider_guid` is valid.
+    let enable_err = unsafe {
+        EnableTraceEx2(
             trace_handle,
-            &provider_guid,
+            &raw const provider_guid,
             EVENT_CONTROL_CODE_ENABLE_PROVIDER.0,
             4,
             u64::MAX,
             0,
             0,
             None::<*const ENABLE_TRACE_PARAMETERS>,
-        );
-        if enable_err != WIN32_ERROR(0) {
-            if let Some(stop_props) = init_etw_properties(&mut stop_buf) {
-                let _ = ControlTraceW(
-                    trace_handle,
-                    windows::core::PCWSTR(name_w.as_ptr()),
-                    stop_props,
-                    EVENT_TRACE_CONTROL_STOP,
-                );
-            }
-            drop(Box::from_raw(sink_ptr));
-            return Err(Sys2RustError::SourceUnavailable {
-                source_name: "ETW EnableTraceEx2",
-                detail: format!("EnableTraceEx2 failed with code {}", enable_err.0),
-            });
-        }
-
-        let mut log_name_w = name_w.clone();
-        let mut logfile: EVENT_TRACE_LOGFILEW = zeroed();
-        logfile.LoggerName = PWSTR(log_name_w.as_mut_ptr());
-        logfile.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
-        logfile.Anonymous2.EventRecordCallback = Some(etw_record_callback);
-        logfile.Context = sink_ptr.cast();
-
-        let consumer = OpenTraceW(&mut logfile);
-        if consumer.Value == u64::MAX {
-            if let Some(stop_props) = init_etw_properties(&mut stop_buf) {
-                let _ = ControlTraceW(
-                    trace_handle,
-                    windows::core::PCWSTR(name_w.as_ptr()),
-                    stop_props,
-                    EVENT_TRACE_CONTROL_STOP,
-                );
-            }
-            drop(Box::from_raw(sink_ptr));
-            return Err(Sys2RustError::SourceUnavailable {
-                source_name: "ETW OpenTraceW",
-                detail: format!("OpenTraceW('{session_name}') returned INVALID_PROCESSTRACE_HANDLE"),
-            });
-        }
-
-        let worker = std::thread::spawn(move || {
-            let handles = [consumer];
-            let _ = ProcessTrace(&handles, None, None);
-        });
-
-        std::thread::sleep(std::time::Duration::from_millis(capture_ms.clamp(50, 2000)));
+        )
+    };
+    if enable_err != WIN32_ERROR(0) {
         if let Some(stop_props) = init_etw_properties(&mut stop_buf) {
-            let _ = ControlTraceW(
+            // SAFETY: `trace_handle` is active; stop it before returning error.
+            let _ = unsafe {
+                ControlTraceW(
+                    trace_handle,
+                    windows::core::PCWSTR(name_w.as_ptr()),
+                    stop_props,
+                    EVENT_TRACE_CONTROL_STOP,
+                )
+            };
+        }
+        // SAFETY: `sink_ptr` came from `Box::into_raw` and consumer was never opened.
+        unsafe { drop(Box::from_raw(sink_ptr)) };
+        return Err(Sys2RustError::SourceUnavailable {
+            source_name: "ETW EnableTraceEx2",
+            detail: format!("EnableTraceEx2 failed with code {}", enable_err.0),
+        });
+    }
+
+    let mut log_name_w = name_w.clone();
+    // SAFETY: `EVENT_TRACE_LOGFILEW` is a plain-old-data C struct valid when zeroed before populating fields.
+    let mut logfile: EVENT_TRACE_LOGFILEW = unsafe { zeroed() };
+    logfile.LoggerName = PWSTR(log_name_w.as_mut_ptr());
+    logfile.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+    logfile.Anonymous2.EventRecordCallback = Some(etw_record_callback);
+    logfile.Context = sink_ptr.cast();
+
+    // SAFETY: `logfile` references live `log_name_w` and `sink_ptr` for the trace session.
+    let consumer = unsafe { OpenTraceW(&raw mut logfile) };
+    if consumer.Value == u64::MAX {
+        if let Some(stop_props) = init_etw_properties(&mut stop_buf) {
+            // SAFETY: `trace_handle` is active; stop it before returning error.
+            let _ = unsafe {
+                ControlTraceW(
+                    trace_handle,
+                    windows::core::PCWSTR(name_w.as_ptr()),
+                    stop_props,
+                    EVENT_TRACE_CONTROL_STOP,
+                )
+            };
+        }
+        // SAFETY: `sink_ptr` came from `Box::into_raw` and `OpenTraceW` failed.
+        unsafe { drop(Box::from_raw(sink_ptr)) };
+        return Err(Sys2RustError::SourceUnavailable {
+            source_name: "ETW OpenTraceW",
+            detail: format!("OpenTraceW('{session_name}') returned INVALID_PROCESSTRACE_HANDLE"),
+        });
+    }
+
+    let worker = std::thread::spawn(move || {
+        let handles = [consumer];
+        // SAFETY: `consumer` is a valid opened ETW consumer handle and `sink_ptr` outlives `worker.join()`.
+        let _ = unsafe { ProcessTrace(&handles, None, None) };
+    });
+
+    std::thread::sleep(std::time::Duration::from_millis(capture_ms.clamp(50, 2000)));
+    if let Some(stop_props) = init_etw_properties(&mut stop_buf) {
+        // SAFETY: `trace_handle` is active; stop trace so `ProcessTrace` terminates cleanly.
+        let _ = unsafe {
+            ControlTraceW(
                 trace_handle,
                 windows::core::PCWSTR(name_w.as_ptr()),
                 stop_props,
                 EVENT_TRACE_CONTROL_STOP,
-            );
-        }
-        let _ = CloseTrace(consumer);
-        let _ = worker.join();
-
-        let sink = Box::from_raw(sink_ptr);
-        let raw = sink.raw_events.into_inner().unwrap_or_default();
-        let tdh = sink.tdh_events.into_inner().unwrap_or_default();
-        Ok((raw, tdh))
+            )
+        };
     }
+    // SAFETY: `consumer` is an opened ETW trace handle.
+    let _ = unsafe { CloseTrace(consumer) };
+    let _ = worker.join();
+
+    // SAFETY: `worker` has joined, so `etw_record_callback` can no longer access `sink_ptr`.
+    let sink = unsafe { Box::from_raw(sink_ptr) };
+    let raw = sink.raw_events.into_inner().unwrap_or_default();
+    let tdh = sink.tdh_events.into_inner().unwrap_or_default();
+    Ok((raw, tdh))
 }
 
 fn map_tdh_file_events(events: &[TdhDecodedEvent]) -> Vec<FileActivityEntry> {
@@ -1023,34 +1096,47 @@ impl ProcBackend for LiveProcBackend {
             let mut priv_bytes = 0u64;
             let mut cpu_ms = 0u64;
 
-            // SAFETY: Queries session ID, opens process with read-only rights, inspects memory/CPU counters into initialized stack structs, and closes `h` on drop.
-            unsafe {
-                let _ = windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(pid, &mut session_id);
-                if let Ok(h_raw) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, false, pid)
-                    .or_else(|_| OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid))
-                {
-                    let h = OwnedHandleGuard(h_raw);
-                    image_path = query_process_image_path(h.0);
-                    cmdline = query_process_cmdline(h.0);
-                    (user, il) = query_process_user_and_il(h.0);
+            // SAFETY: `pid` is a process identifier and `session_id` receives its session ID.
+            let _ = unsafe { windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(pid, &raw mut session_id) };
+            // SAFETY: Opens `pid` read-only (`PROCESS_QUERY_LIMITED_INFORMATION`), managed by `OwnedHandleGuard`.
+            let opened = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, false, pid) }
+                // SAFETY: Fallback open with `PROCESS_QUERY_LIMITED_INFORMATION` only.
+                .or_else(|_| unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) });
+            if let Ok(h_raw) = opened {
+                let h = OwnedHandleGuard(h_raw);
+                image_path = query_process_image_path(h.0);
+                cmdline = query_process_cmdline(h.0);
+                (user, il) = query_process_user_and_il(h.0);
 
-                    let mut pmc: PROCESS_MEMORY_COUNTERS = zeroed();
-                    pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-                    if GetProcessMemoryInfo(h.0, &mut pmc, pmc.cb).is_ok() {
-                        ws_bytes = pmc.WorkingSetSize as u64;
-                        priv_bytes = pmc.PagefileUsage as u64;
-                    }
+                // SAFETY: `PROCESS_MEMORY_COUNTERS` is a plain-old-data C struct valid when zeroed with `cb` set.
+                let mut pmc: PROCESS_MEMORY_COUNTERS = unsafe { zeroed() };
+                pmc.cb = u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS>()).unwrap_or(u32::MAX);
+                // SAFETY: `h.0` is open and `pmc.cb` matches `PROCESS_MEMORY_COUNTERS`.
+                if unsafe { GetProcessMemoryInfo(h.0, &raw mut pmc, pmc.cb) }.is_ok() {
+                    ws_bytes = pmc.WorkingSetSize as u64;
+                    priv_bytes = pmc.PagefileUsage as u64;
+                }
 
-                    let (mut create_ft, mut exit_ft, mut kern_ft, mut user_ft) = (
-                        FILETIME::default(),
-                        FILETIME::default(),
-                        FILETIME::default(),
-                        FILETIME::default(),
-                    );
-                    if GetProcessTimes(h.0, &mut create_ft, &mut exit_ft, &mut kern_ft, &mut user_ft).is_ok() {
-                        let ticks = filetime_to_u64(kern_ft).saturating_add(filetime_to_u64(user_ft));
-                        cpu_ms = ticks / 10_000;
-                    }
+                let (mut create_ft, mut exit_ft, mut kern_ft, mut user_ft) = (
+                    FILETIME::default(),
+                    FILETIME::default(),
+                    FILETIME::default(),
+                    FILETIME::default(),
+                );
+                // SAFETY: `h.0` is open and all four `FILETIME` pointers are writable stack locals.
+                let times_ok = unsafe {
+                    GetProcessTimes(
+                        h.0,
+                        &raw mut create_ft,
+                        &raw mut exit_ft,
+                        &raw mut kern_ft,
+                        &raw mut user_ft,
+                    )
+                }
+                .is_ok();
+                if times_ok {
+                    let ticks = filetime_to_u64(kern_ft).saturating_add(filetime_to_u64(user_ft));
+                    cpu_ms = ticks / 10_000;
                 }
             }
 
@@ -1075,82 +1161,89 @@ impl ProcBackend for LiveProcBackend {
         let filter = self.effective_pid(pid_filter);
         let pmap = process_name_map();
         let mut out = Vec::new();
-        // SAFETY: Enumerates Toolhelp32 thread snapshot with `THREADENTRY32.dwSize` initialized, queries thread start address and times via stack buffers, and closes all handles on drop.
-        unsafe {
-            let Ok(snap_raw) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) else {
-                return Err(Sys2RustError::SourceUnavailable {
-                    source_name: "CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD)",
-                    detail: "Failed to snapshot system threads".to_string(),
-                });
-            };
-            let snap = OwnedHandleGuard(snap_raw);
-            let mut te: THREADENTRY32 = zeroed();
-            te.dwSize = size_of::<THREADENTRY32>() as u32;
-            if Thread32First(snap.0, &mut te).is_ok() {
-                loop {
-                    if filter.is_none_or(|p| p == te.th32OwnerProcessID) {
-                        let proc_name = pmap
-                            .get(&te.th32OwnerProcessID)
-                            .map(|v| v.0.clone())
-                            .unwrap_or_else(|| format!("PID {}", te.th32OwnerProcessID));
+        // SAFETY: Enumerates Toolhelp32 thread snapshot; closed by `OwnedHandleGuard`.
+        let Ok(snap_raw) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }) else {
+            return Err(Sys2RustError::SourceUnavailable {
+                source_name: "CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD)",
+                detail: "Failed to snapshot system threads".to_string(),
+            });
+        };
+        let snap = OwnedHandleGuard(snap_raw);
+        // SAFETY: `THREADENTRY32` is a plain-old-data C struct valid when zeroed with `dwSize` set.
+        let mut te: THREADENTRY32 = unsafe { zeroed() };
+        te.dwSize = u32::try_from(size_of::<THREADENTRY32>()).unwrap_or(u32::MAX);
+        // SAFETY: `snap.0` is an open snapshot handle and `te.dwSize` is initialized.
+        if unsafe { Thread32First(snap.0, &raw mut te) }.is_ok() {
+            loop {
+                if filter.is_none_or(|p| p == te.th32OwnerProcessID) {
+                    let proc_name = pmap
+                        .get(&te.th32OwnerProcessID)
+                        .map(|v| v.0.clone())
+                        .unwrap_or_else(|| format!("PID {}", te.th32OwnerProcessID));
 
-                        let mut start_addr = 0u64;
-                        let mut created_time: Option<DateTime<Utc>> = None;
-                        let mut user_ms = 0u64;
-                        let mut kernel_ms = 0u64;
+                    let mut start_addr = 0u64;
+                    let mut created_time: Option<DateTime<Utc>> = None;
+                    let mut user_ms = 0u64;
+                    let mut kernel_ms = 0u64;
 
-                        if let Ok(ht_raw) = OpenThread(THREAD_QUERY_INFORMATION, false, te.th32ThreadID)
-                            .or_else(|_| OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, te.th32ThreadID))
-                        {
-                            let ht = OwnedHandleGuard(ht_raw);
-                            let mut ret = 0u32;
-                            let mut sa: usize = 0;
-                            if NtQueryInformationThread(
+                    // SAFETY: Opens `te.th32ThreadID` read-only; closed by `OwnedHandleGuard`.
+                    let thread_res = unsafe { OpenThread(THREAD_QUERY_INFORMATION, false, te.th32ThreadID) }
+                        // SAFETY: Fallback open with `THREAD_QUERY_LIMITED_INFORMATION`.
+                        .or_else(|_| unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, te.th32ThreadID) });
+                    if let Ok(ht_raw) = thread_res {
+                        let ht = OwnedHandleGuard(ht_raw);
+                        let mut ret = 0u32;
+                        let mut sa: usize = 0;
+                        // SAFETY: `ht.0` is open and `sa` matches `size_of::<usize>()`.
+                        let sa_st = unsafe {
+                            NtQueryInformationThread(
                                 ht.0,
                                 THREADINFOCLASS(9), // ThreadQuerySetWin32StartAddress
                                 (&raw mut sa).cast(),
-                                size_of::<usize>() as u32,
-                                &mut ret,
+                                u32::try_from(size_of::<usize>()).unwrap_or(u32::MAX),
+                                &raw mut ret,
                             )
-                            .0 >= 0
-                            {
-                                start_addr = sa as u64;
-                            }
-                            let mut times = [0u64; 4]; // Create, Exit, Kernel, User
-                            if NtQueryInformationThread(
+                        };
+                        if sa_st.0 >= 0 {
+                            start_addr = sa as u64;
+                        }
+                        let mut times = [0u64; 4]; // Create, Exit, Kernel, User
+                        // SAFETY: `ht.0` is open and `times` matches `size_of::<[u64; 4]>()`.
+                        let times_st = unsafe {
+                            NtQueryInformationThread(
                                 ht.0,
                                 THREADINFOCLASS(1), // ThreadTimes
                                 times.as_mut_ptr().cast(),
-                                size_of::<[u64; 4]>() as u32,
-                                &mut ret,
+                                u32::try_from(size_of::<[u64; 4]>()).unwrap_or(u32::MAX),
+                                &raw mut ret,
                             )
-                            .0 >= 0
-                            {
-                                created_time = filetime_to_datetime(times[0]);
-                                kernel_ms = times[2] / 10_000;
-                                user_ms = times[3] / 10_000;
-                            }
+                        };
+                        if times_st.0 >= 0 {
+                            created_time = filetime_to_datetime(times[0]);
+                            kernel_ms = times[2] / 10_000;
+                            user_ms = times[3] / 10_000;
                         }
+                    }
 
-                        out.push(ThreadEntry {
-                            tid: te.th32ThreadID,
-                            pid: te.th32OwnerProcessID,
-                            process_name: proc_name,
-                            start_address: start_addr,
-                            context_switches: 0,
-                            priority: te.tpBasePri,
-                            base_priority: te.tpBasePri,
-                            state: "Active".to_string(),
-                            wait_reason: "None".to_string(),
-                            user_time_ms: user_ms,
-                            kernel_time_ms: kernel_ms,
-                            created_time,
-                            suspended: false,
-                        });
-                    }
-                    if Thread32Next(snap.0, &mut te).is_err() {
-                        break;
-                    }
+                    out.push(ThreadEntry {
+                        tid: te.th32ThreadID,
+                        pid: te.th32OwnerProcessID,
+                        process_name: proc_name,
+                        start_address: start_addr,
+                        context_switches: 0,
+                        priority: te.tpBasePri,
+                        base_priority: te.tpBasePri,
+                        state: "Active".to_string(),
+                        wait_reason: "None".to_string(),
+                        user_time_ms: user_ms,
+                        kernel_time_ms: kernel_ms,
+                        created_time,
+                        suspended: false,
+                    });
+                }
+                // SAFETY: `snap.0` and `te` continue the active Toolhelp32 thread enumeration.
+                if unsafe { Thread32Next(snap.0, &raw mut te) }.is_err() {
+                    break;
                 }
             }
         }
@@ -1166,43 +1259,45 @@ impl ProcBackend for LiveProcBackend {
             if filter.is_some_and(|f| f != pid) {
                 continue;
             }
-            // SAFETY: Enumerates loaded modules for `pid` via Toolhelp32 with `MODULEENTRY32W.dwSize` initialized and closes `snap` on drop.
-            unsafe {
-                let Ok(snap_raw) = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) else {
-                    continue;
-                };
-                let snap = OwnedHandleGuard(snap_raw);
-                let mut me: MODULEENTRY32W = zeroed();
-                me.dwSize = size_of::<MODULEENTRY32W>() as u32;
-                if Module32FirstW(snap.0, &mut me).is_ok() {
-                    loop {
-                        let dll_path = wchar_slice_to_string(&me.szExePath);
-                        let dll_name = wchar_slice_to_string(&me.szModule);
-                        let key = dll_path.to_ascii_lowercase();
-                        let entry = by_path.entry(key).or_insert_with(|| {
-                            let (product_name, file_version, company) = query_file_version_strings(&dll_path);
-                            (
-                                LoadedDllEntry {
-                                    dll_path: dll_path.clone(),
-                                    dll_name,
-                                    process_count: 0,
-                                    processes: String::new(),
-                                    base_address: me.modBaseAddr as u64,
-                                    size_bytes: u64::from(me.modBaseSize),
-                                    product_name,
-                                    file_version,
-                                    company,
-                                    signed: false,
-                                },
-                                Vec::new(),
-                            )
-                        });
-                        if !entry.1.contains(&proc_name) {
-                            entry.1.push(proc_name.clone());
-                        }
-                        if Module32NextW(snap.0, &mut me).is_err() {
-                            break;
-                        }
+            // SAFETY: Enumerates Toolhelp32 module snapshot for `pid`; closed by `OwnedHandleGuard`.
+            let Ok(snap_raw) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) })
+            else {
+                continue;
+            };
+            let snap = OwnedHandleGuard(snap_raw);
+            // SAFETY: `MODULEENTRY32W` is a plain-old-data C struct valid when zeroed with `dwSize` set.
+            let mut me: MODULEENTRY32W = unsafe { zeroed() };
+            me.dwSize = u32::try_from(size_of::<MODULEENTRY32W>()).unwrap_or(u32::MAX);
+            // SAFETY: `snap.0` is an open snapshot handle and `me.dwSize` is initialized.
+            if unsafe { Module32FirstW(snap.0, &raw mut me) }.is_ok() {
+                loop {
+                    let dll_path = wchar_slice_to_string(&me.szExePath);
+                    let dll_name = wchar_slice_to_string(&me.szModule);
+                    let key = dll_path.to_ascii_lowercase();
+                    let entry = by_path.entry(key).or_insert_with(|| {
+                        let (product_name, file_version, company) = query_file_version_strings(&dll_path);
+                        (
+                            LoadedDllEntry {
+                                dll_path: dll_path.clone(),
+                                dll_name,
+                                process_count: 0,
+                                processes: String::new(),
+                                base_address: me.modBaseAddr as u64,
+                                size_bytes: u64::from(me.modBaseSize),
+                                product_name,
+                                file_version,
+                                company,
+                                signed: false,
+                            },
+                            Vec::new(),
+                        )
+                    });
+                    if !entry.1.contains(&proc_name) {
+                        entry.1.push(proc_name.clone());
+                    }
+                    // SAFETY: `snap.0` and `me` continue the active Toolhelp32 module enumeration.
+                    if unsafe { Module32NextW(snap.0, &raw mut me) }.is_err() {
+                        break;
                     }
                 }
             }
@@ -1211,7 +1306,7 @@ impl ProcBackend for LiveProcBackend {
         let mut out: Vec<LoadedDllEntry> = by_path
             .into_values()
             .map(|(mut item, procs)| {
-                item.process_count = procs.len() as u32;
+                item.process_count = u32::try_from(procs.len()).unwrap_or(u32::MAX);
                 item.processes = procs.join(", ");
                 item
             })
@@ -1229,112 +1324,122 @@ impl ProcBackend for LiveProcBackend {
             .unwrap_or_else(|| format!("PID {filter}"));
 
         let mut out = Vec::new();
-        // SAFETY: Queries `SystemExtendedHandleInformation` into dynamically resized `AlignedBuf`, bounds-checks handle table entries, skips blocking named pipes, and closes duplicated/process handles via `OwnedHandleGuard`.
-        unsafe {
-            let mut cap = 128 * 1024usize;
-            let mut buf = AlignedBuf::zeroed(cap);
-            let mut ret;
-            loop {
-                ret = 0u32;
-                let st = NtQuerySystemInformation(
+        let mut cap = 128 * 1024usize;
+        let mut buf = AlignedBuf::zeroed(cap);
+        let mut ret;
+        loop {
+            ret = 0u32;
+            let buf_len_u32 = u32::try_from(buf.byte_len()).unwrap_or(u32::MAX);
+            // SAFETY: Queries `SystemExtendedHandleInformation` into 8-byte aligned `buf` of `buf_len_u32` bytes.
+            let st = unsafe {
+                NtQuerySystemInformation(
                     SYSTEM_INFORMATION_CLASS(64), // SystemExtendedHandleInformation
                     buf.as_mut_ptr().cast(),
-                    buf.byte_len() as u32,
-                    &mut ret,
-                );
-                if st == NTSTATUS(0xC000_0004u32 as i32) && cap < 32 * 1024 * 1024 {
-                    cap *= 2;
-                    buf.resize_zeroed(cap);
-                    continue;
-                }
-                if st.0 < 0 {
-                    return Err(Sys2RustError::SourceUnavailable {
-                        source_name: "NtQuerySystemInformation(SystemExtendedHandleInformation)",
-                        detail: format!("NTSTATUS {:#010x}", st.0 as u32),
-                    });
-                }
-                break;
+                    buf_len_u32,
+                    &raw mut ret,
+                )
+            };
+            if st == NTSTATUS(0xC000_0004u32.cast_signed()) && cap < 32 * 1024 * 1024 {
+                cap *= 2;
+                buf.resize_zeroed(cap);
+                continue;
             }
+            if st.0 < 0 {
+                return Err(Sys2RustError::SourceUnavailable {
+                    source_name: "NtQuerySystemInformation(SystemExtendedHandleInformation)",
+                    detail: format!("NTSTATUS {:#010x}", st.0.cast_unsigned()),
+                });
+            }
+            break;
+        }
 
-            let valid_len = if ret > 0 {
-                (ret as usize).min(buf.byte_len())
-            } else {
-                buf.byte_len()
-            };
-            let header_size = size_of::<SystemHandleInformationExHeader>();
-            let Some(hdr) = buf.as_ref_with_len::<SystemHandleInformationExHeader>(valid_len) else {
-                return Ok(out);
-            };
-            let max_entries = valid_len.saturating_sub(header_size) / size_of::<SystemHandleTableEntryInfoEx>();
-            let count = hdr.number_of_handles.min(max_entries);
-            let entries = buf
-                .as_slice_at_with_len::<SystemHandleTableEntryInfoEx>(header_size, count, valid_len)
+        let valid_len = if ret > 0 {
+            (ret as usize).min(buf.byte_len())
+        } else {
+            buf.byte_len()
+        };
+        let header_size = size_of::<SystemHandleInformationExHeader>();
+        // SAFETY: `NtQuerySystemInformation` initialized `SystemHandleInformationExHeader` within `valid_len`.
+        let Some(hdr) = (unsafe { buf.as_ref_with_len::<SystemHandleInformationExHeader>(valid_len) }) else {
+            return Ok(out);
+        };
+        let max_entries = valid_len.saturating_sub(header_size) / size_of::<SystemHandleTableEntryInfoEx>();
+        let count = hdr.number_of_handles.min(max_entries);
+        // SAFETY: `NtQuerySystemInformation` initialized `count` `SystemHandleTableEntryInfoEx` items at `header_size`.
+        let entries =
+            unsafe { buf.as_slice_at_with_len::<SystemHandleTableEntryInfoEx>(header_size, count, valid_len) }
                 .unwrap_or(&[]);
 
-            let Ok(h_proc_raw) = OpenProcess(windows::Win32::System::Threading::PROCESS_DUP_HANDLE, false, filter)
-            else {
-                return Err(Sys2RustError::PermissionDenied {
-                    operation: "OpenProcess(PROCESS_DUP_HANDLE)",
-                    detail: format!("Cannot inspect handles of PID {filter}"),
-                    hint: "Run elevated or target a user-owned process".to_string(),
-                });
-            };
-            let h_proc = OwnedHandleGuard(h_proc_raw);
-            let me = GetCurrentProcess();
+        // SAFETY: Opens `filter` with `PROCESS_DUP_HANDLE`; closed by `OwnedHandleGuard`.
+        let Ok(h_proc_raw) =
+            (unsafe { OpenProcess(windows::Win32::System::Threading::PROCESS_DUP_HANDLE, false, filter) })
+        else {
+            return Err(Sys2RustError::PermissionDenied {
+                operation: "OpenProcess(PROCESS_DUP_HANDLE)",
+                detail: format!("Cannot inspect handles of PID {filter}"),
+                hint: "Run elevated or target a user-owned process".to_string(),
+            });
+        };
+        let h_proc = OwnedHandleGuard(h_proc_raw);
+        // SAFETY: Pseudo-handle to current process.
+        let me = unsafe { GetCurrentProcess() };
 
-            for entry in entries
-                .iter()
-                .filter(|e| e.unique_process_id == filter as usize)
-                .take(512)
-            {
-                if self.stalled_handle_workers.load(Ordering::Relaxed) >= MAX_STALLED_WORKERS {
-                    out.push(HandleEntry {
-                        pid: filter,
-                        process_name: proc_name.clone(),
-                        handle_value: entry.handle_value as u64,
-                        object_type: format!("TypeIndex({})", entry.object_type_index),
-                        object_name: "<pipe guard active: stalled worker cap reached>".to_string(),
-                        access_mask: entry.granted_access,
-                        handle_count: 1,
-                    });
-                    continue;
-                }
-                let mut dup_raw = HANDLE::default();
-                if DuplicateHandle(
-                    h_proc.0,
-                    HANDLE(entry.handle_value as *mut c_void),
-                    me,
-                    &mut dup_raw,
-                    0,
-                    false,
-                    DUPLICATE_SAME_ACCESS,
-                )
-                .is_err()
-                {
-                    continue;
-                }
-                let dup = OwnedHandleGuard(dup_raw);
-                let obj_type = query_object_type_name(dup.0);
-                let obj_name = if obj_type == "File" && GetFileType(dup.0) == FILE_TYPE_PIPE {
-                    drop(dup);
-                    r"\Device\NamedPipe\<pipe skipped by deadlock guard>".to_string()
-                } else {
-                    query_with_timeout(
-                        self.cfg.handle_query_timeout_ms,
-                        &self.stalled_handle_workers,
-                        move || query_object_name_sync(dup),
-                    )
-                };
+        for entry in entries
+            .iter()
+            .filter(|e| e.unique_process_id == filter as usize)
+            .take(512)
+        {
+            if self.stalled_handle_workers.load(Ordering::Relaxed) >= MAX_STALLED_WORKERS {
                 out.push(HandleEntry {
                     pid: filter,
                     process_name: proc_name.clone(),
                     handle_value: entry.handle_value as u64,
-                    object_type: obj_type,
-                    object_name: obj_name,
+                    object_type: format!("TypeIndex({})", entry.object_type_index),
+                    object_name: "<pipe guard active: stalled worker cap reached>".to_string(),
                     access_mask: entry.granted_access,
                     handle_count: 1,
                 });
+                continue;
             }
+            let mut dup_raw = HANDLE::default();
+            // SAFETY: `h_proc.0` and `me` are valid process handles and `dup_raw` receives a duplicated local handle.
+            let dup_ok = unsafe {
+                DuplicateHandle(
+                    h_proc.0,
+                    HANDLE(entry.handle_value as *mut c_void),
+                    me,
+                    &raw mut dup_raw,
+                    0,
+                    false,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            }
+            .is_ok();
+            if !dup_ok {
+                continue;
+            }
+            let dup = OwnedHandleGuard(dup_raw);
+            let obj_type = query_object_type_name(dup.0);
+            // SAFETY: `dup.0` is an open duplicated kernel handle.
+            let obj_name = if obj_type == "File" && unsafe { GetFileType(dup.0) } == FILE_TYPE_PIPE {
+                drop(dup);
+                r"\Device\NamedPipe\<pipe skipped by deadlock guard>".to_string()
+            } else {
+                query_with_timeout(
+                    self.cfg.handle_query_timeout_ms,
+                    &self.stalled_handle_workers,
+                    move || query_object_name_sync(dup),
+                )
+            };
+            out.push(HandleEntry {
+                pid: filter,
+                process_name: proc_name.clone(),
+                handle_value: entry.handle_value as u64,
+                object_type: obj_type,
+                object_name: obj_name,
+                access_mask: entry.granted_access,
+                handle_count: 1,
+            });
         }
 
         Ok(out)
@@ -1383,74 +1488,82 @@ impl ProcBackend for LiveProcBackend {
     fn list_heap_blocks(&self, pid_filter: Option<u32>) -> Sys2RustResult<Vec<HeapBlockEntry>> {
         let pid = self.effective_pid(pid_filter).unwrap_or_else(std::process::id);
         let mut out = Vec::new();
-        // SAFETY: Enumerates Toolhelp32 heap lists/entries with initialized `dwSize`, reads at most 32 bytes via `ReadProcessMemory`, and closes handles on drop.
-        unsafe {
-            let Ok(snap_raw) = CreateToolhelp32Snapshot(TH32CS_SNAPHEAPLIST, pid) else {
-                return Err(Sys2RustError::PermissionDenied {
-                    operation: "CreateToolhelp32Snapshot(TH32CS_SNAPHEAPLIST)",
-                    detail: format!("Cannot snapshot heaps for PID {pid}"),
-                    hint: "Target an accessible process or run elevated".to_string(),
-                });
-            };
-            let snap = OwnedHandleGuard(snap_raw);
-            let h_proc = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-                .ok()
-                .map(OwnedHandleGuard);
-            let mut hl: HEAPLIST32 = zeroed();
-            hl.dwSize = size_of::<HEAPLIST32>();
-            if Heap32ListFirst(snap.0, &mut hl).is_ok() {
-                loop {
-                    let mut he: HEAPENTRY32 = zeroed();
-                    he.dwSize = size_of::<HEAPENTRY32>();
-                    if Heap32First(&mut he, hl.th32ProcessID, hl.th32HeapID).is_ok() {
-                        loop {
-                            if out.len() >= self.cfg.max_heap_blocks {
-                                break;
-                            }
-                            let mut preview = [0u8; 32];
-                            let mut read_len = 0usize;
-                            if let Some(ref hp) = h_proc {
-                                let to_read = he.dwBlockSize.min(preview.len());
-                                if ReadProcessMemory(
+        // SAFETY: Enumerates Toolhelp32 heap snapshot for `pid`; closed by `OwnedHandleGuard`.
+        let Ok(snap_raw) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPHEAPLIST, pid) }) else {
+            return Err(Sys2RustError::PermissionDenied {
+                operation: "CreateToolhelp32Snapshot(TH32CS_SNAPHEAPLIST)",
+                detail: format!("Cannot snapshot heaps for PID {pid}"),
+                hint: "Target an accessible process or run elevated".to_string(),
+            });
+        };
+        let snap = OwnedHandleGuard(snap_raw);
+        // SAFETY: Opens `pid` read-only for memory preview; closed by `OwnedHandleGuard`.
+        let h_proc = unsafe { OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+            .ok()
+            .map(OwnedHandleGuard);
+        // SAFETY: `HEAPLIST32` is a plain-old-data C struct valid when zeroed with `dwSize` set.
+        let mut hl: HEAPLIST32 = unsafe { zeroed() };
+        hl.dwSize = size_of::<HEAPLIST32>();
+        // SAFETY: `snap.0` is open and `hl.dwSize` is initialized.
+        if unsafe { Heap32ListFirst(snap.0, &raw mut hl) }.is_ok() {
+            loop {
+                // SAFETY: `HEAPENTRY32` is a plain-old-data C struct valid when zeroed with `dwSize` set.
+                let mut he: HEAPENTRY32 = unsafe { zeroed() };
+                he.dwSize = size_of::<HEAPENTRY32>();
+                // SAFETY: `hl` identifies a valid heap list and `he.dwSize` is initialized.
+                if unsafe { Heap32First(&raw mut he, hl.th32ProcessID, hl.th32HeapID) }.is_ok() {
+                    loop {
+                        if out.len() >= self.cfg.max_heap_blocks {
+                            break;
+                        }
+                        let mut preview = [0u8; 32];
+                        let mut read_len = 0usize;
+                        if let Some(ref hp) = h_proc {
+                            let to_read = he.dwBlockSize.min(preview.len());
+                            // SAFETY: `hp.0` is open with `PROCESS_VM_READ` and `preview` holds `to_read` writable bytes.
+                            let read_ok = unsafe {
+                                ReadProcessMemory(
                                     hp.0,
                                     he.dwAddress as *const c_void,
                                     preview.as_mut_ptr().cast(),
                                     to_read,
-                                    Some(&mut read_len),
+                                    Some(&raw mut read_len),
                                 )
-                                .is_err()
-                                {
-                                    read_len = 0;
-                                }
                             }
-                            let slice = &preview[..read_len];
-                            let ascii_preview: String = slice
-                                .iter()
-                                .map(|&b| {
-                                    if b.is_ascii_graphic() || b == b' ' {
-                                        b as char
-                                    } else {
-                                        '.'
-                                    }
-                                })
-                                .collect();
-                            out.push(HeapBlockEntry {
-                                pid,
-                                heap_id: hl.th32HeapID as u64,
-                                block_address: he.dwAddress as u64,
-                                size_bytes: he.dwBlockSize as u64,
-                                flags: format!("{:#x}", he.dwFlags.0),
-                                ascii_preview,
-                                hex_preview: encode_hex_lower(slice),
-                            });
-                            if Heap32Next(&mut he).is_err() {
-                                break;
+                            .is_ok();
+                            if !read_ok {
+                                read_len = 0;
                             }
                         }
+                        let slice = &preview[..read_len];
+                        let ascii_preview: String = slice
+                            .iter()
+                            .map(|&b| {
+                                if b.is_ascii_graphic() || b == b' ' {
+                                    b as char
+                                } else {
+                                    '.'
+                                }
+                            })
+                            .collect();
+                        out.push(HeapBlockEntry {
+                            pid,
+                            heap_id: hl.th32HeapID as u64,
+                            block_address: he.dwAddress as u64,
+                            size_bytes: he.dwBlockSize as u64,
+                            flags: format!("{:#x}", he.dwFlags.0),
+                            ascii_preview,
+                            hex_preview: encode_hex_lower(slice),
+                        });
+                        // SAFETY: `he` continues the active Toolhelp32 heap block enumeration.
+                        if unsafe { Heap32Next(&raw mut he) }.is_err() {
+                            break;
+                        }
                     }
-                    if out.len() >= self.cfg.max_heap_blocks || Heap32ListNext(snap.0, &mut hl).is_err() {
-                        break;
-                    }
+                }
+                // SAFETY: `snap.0` and `hl` continue the active Toolhelp32 heap list enumeration.
+                if out.len() >= self.cfg.max_heap_blocks || unsafe { Heap32ListNext(snap.0, &raw mut hl) }.is_err() {
+                    break;
                 }
             }
         }
@@ -1465,30 +1578,30 @@ impl ProcBackend for LiveProcBackend {
             if filter.is_some_and(|f| f != pid) || pid == 0 {
                 continue;
             }
-            // SAFETY: Opens `pid` with `PROCESS_QUERY_LIMITED_INFORMATION`, reads GDI/USER handle counts, and closes `h` on drop.
-            unsafe {
-                let Ok(h_raw) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-                    continue;
-                };
-                let h = OwnedHandleGuard(h_raw);
-                let all_gdi = GetGuiResources(h.0, GR_GDIOBJECTS);
-                let user_objects = GetGuiResources(h.0, GR_USEROBJECTS);
-                if all_gdi > 0 || user_objects > 0 || filter == Some(pid) {
-                    out.push(GdiProcessEntry {
-                        pid,
-                        process_name: name,
-                        pen: 0,
-                        brush: 0,
-                        font: 0,
-                        bitmap: 0,
-                        region: 0,
-                        dc: 0,
-                        metafile: 0,
-                        other_gdi: all_gdi,
-                        all_gdi,
-                        user_objects,
-                    });
-                }
+            // SAFETY: Opens `pid` with `PROCESS_QUERY_LIMITED_INFORMATION`; closed by `OwnedHandleGuard`.
+            let Ok(h_raw) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+                continue;
+            };
+            let h = OwnedHandleGuard(h_raw);
+            // SAFETY: `h.0` is an open process handle.
+            let all_gdi = unsafe { GetGuiResources(h.0, GR_GDIOBJECTS) };
+            // SAFETY: `h.0` is an open process handle.
+            let user_objects = unsafe { GetGuiResources(h.0, GR_USEROBJECTS) };
+            if all_gdi > 0 || user_objects > 0 || filter == Some(pid) {
+                out.push(GdiProcessEntry {
+                    pid,
+                    process_name: name,
+                    pen: 0,
+                    brush: 0,
+                    font: 0,
+                    bitmap: 0,
+                    region: 0,
+                    dc: 0,
+                    metafile: 0,
+                    other_gdi: all_gdi,
+                    all_gdi,
+                    user_objects,
+                });
             }
         }
         Ok(out)
@@ -1500,19 +1613,21 @@ impl ProcBackend for LiveProcBackend {
         }
         // SAFETY: Win32 `WNDENUMPROC` callback invoked synchronously by `EnumWindows` with `lparam` pointing to `ctx`.
         unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            // SAFETY: `lparam.0` points to `ctx` on `detect_hung_windows`'s stack frame and `title` is a 256-u16 stack array.
-            unsafe {
-                if IsHungAppWindow(hwnd).as_bool() {
-                    let mut pid = 0u32;
-                    let tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-                    let mut title = [0u16; 256];
-                    let len = GetWindowTextW(hwnd, &mut title);
-                    let title_str = String::from_utf16_lossy(&title[..len as usize]);
-                    let ctx = &mut *(lparam.0 as *mut EnumCtx);
-                    ctx.hung.push((hwnd, pid, tid, title_str));
-                }
-                BOOL(1)
+            // SAFETY: `hwnd` is a top-level window handle passed by `EnumWindows`.
+            if unsafe { IsHungAppWindow(hwnd) }.as_bool() {
+                let mut pid = 0u32;
+                // SAFETY: `hwnd` is valid and `pid` receives the owning process ID.
+                let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut pid)) };
+                let mut title = [0u16; 256];
+                // SAFETY: `hwnd` is valid and `title` is a 256-`u16` stack buffer.
+                let len = unsafe { GetWindowTextW(hwnd, &mut title) };
+                let len_usize = usize::try_from(len).unwrap_or(0).min(title.len());
+                let title_str = String::from_utf16_lossy(&title[..len_usize]);
+                // SAFETY: `lparam.0` points to `EnumCtx` on `detect_hung_windows`'s stack frame.
+                let ctx = unsafe { &mut *(lparam.0 as *mut EnumCtx) };
+                ctx.hung.push((hwnd, pid, tid, title_str));
             }
+            BOOL(1)
         }
 
         let mut ctx = EnumCtx { hung: Vec::new() };
@@ -1542,67 +1657,71 @@ impl ProcBackend for LiveProcBackend {
             }
 
             let mut stack_frames = Vec::new();
-            // SAFETY: `hp` and `ht` are valid open handles and `ht` is suspended by `ThreadSuspendGuard` during `GetThreadContext`/`StackWalk64`.
-            unsafe {
-                let mut ctx_rec: CONTEXT = zeroed();
-                let mut frame: STACKFRAME64 = zeroed();
+            // SAFETY: `CONTEXT` is a plain-old-data C struct valid when zeroed before setting `ContextFlags`.
+            let mut ctx_rec: CONTEXT = unsafe { zeroed() };
+            // SAFETY: `STACKFRAME64` is a plain-old-data C struct valid when zeroed before setting fields.
+            let mut frame: STACKFRAME64 = unsafe { zeroed() };
 
+            #[cfg(target_arch = "x86_64")]
+            let machine_type: u32 = {
+                ctx_rec.ContextFlags = windows::Win32::System::Diagnostics::Debug::CONTEXT_FULL_AMD64;
+                0x8664
+            };
+            #[cfg(target_arch = "aarch64")]
+            let machine_type: u32 = {
+                ctx_rec.ContextFlags = windows::Win32::System::Diagnostics::Debug::CONTEXT_FULL_ARM64;
+                0xAA64
+            };
+            #[cfg(target_arch = "x86")]
+            let machine_type: u32 = {
+                ctx_rec.ContextFlags = windows::Win32::System::Diagnostics::Debug::CONTEXT_FULL_X86;
+                0x014c
+            };
+
+            // SAFETY: `ht` is an open suspended thread handle and `ctx_rec` has `ContextFlags` set.
+            if unsafe { GetThreadContext(ht, &raw mut ctx_rec) }.is_ok() {
                 #[cfg(target_arch = "x86_64")]
-                let machine_type: u32 = {
-                    ctx_rec.ContextFlags = windows::Win32::System::Diagnostics::Debug::CONTEXT_FULL_AMD64;
-                    0x8664
-                };
+                {
+                    frame.AddrPC.Offset = ctx_rec.Rip;
+                    frame.AddrFrame.Offset = ctx_rec.Rbp;
+                    frame.AddrStack.Offset = ctx_rec.Rsp;
+                }
                 #[cfg(target_arch = "aarch64")]
-                let machine_type: u32 = {
-                    ctx_rec.ContextFlags = windows::Win32::System::Diagnostics::Debug::CONTEXT_FULL_ARM64;
-                    0xAA64
-                };
+                {
+                    frame.AddrPC.Offset = ctx_rec.Pc;
+                    // SAFETY: `aarch64` `CONTEXT` stores integer frame pointer in `Anonymous.Anonymous.Fp`.
+                    frame.AddrFrame.Offset = unsafe { ctx_rec.Anonymous.Anonymous.Fp };
+                    frame.AddrStack.Offset = ctx_rec.Sp;
+                }
                 #[cfg(target_arch = "x86")]
-                let machine_type: u32 = {
-                    ctx_rec.ContextFlags = windows::Win32::System::Diagnostics::Debug::CONTEXT_FULL_X86;
-                    0x014c
-                };
-
-                if GetThreadContext(ht, &mut ctx_rec).is_ok() {
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        frame.AddrPC.Offset = ctx_rec.Rip;
-                        frame.AddrFrame.Offset = ctx_rec.Rbp;
-                        frame.AddrStack.Offset = ctx_rec.Rsp;
-                    }
-                    #[cfg(target_arch = "aarch64")]
-                    {
-                        frame.AddrPC.Offset = ctx_rec.Pc;
-                        frame.AddrFrame.Offset = ctx_rec.Anonymous.Anonymous.Fp;
-                        frame.AddrStack.Offset = ctx_rec.Sp;
-                    }
-                    #[cfg(target_arch = "x86")]
-                    {
-                        frame.AddrPC.Offset = u64::from(ctx_rec.Eip);
-                        frame.AddrFrame.Offset = u64::from(ctx_rec.Ebp);
-                        frame.AddrStack.Offset = u64::from(ctx_rec.Esp);
-                    }
-                    frame.AddrPC.Mode = AddrModeFlat;
-                    frame.AddrFrame.Mode = AddrModeFlat;
-                    frame.AddrStack.Mode = AddrModeFlat;
-                    for _ in 0..8 {
-                        if !StackWalk64(
+                {
+                    frame.AddrPC.Offset = u64::from(ctx_rec.Eip);
+                    frame.AddrFrame.Offset = u64::from(ctx_rec.Ebp);
+                    frame.AddrStack.Offset = u64::from(ctx_rec.Esp);
+                }
+                frame.AddrPC.Mode = AddrModeFlat;
+                frame.AddrFrame.Mode = AddrModeFlat;
+                frame.AddrStack.Mode = AddrModeFlat;
+                for _ in 0..8 {
+                    // SAFETY: `hp` and `ht` are valid handles and `frame`/`ctx_rec` are initialized for `machine_type`.
+                    let stepped = unsafe {
+                        StackWalk64(
                             machine_type,
                             hp,
                             ht,
-                            &mut frame,
+                            &raw mut frame,
                             (&raw mut ctx_rec).cast(),
                             None,
                             Some(sym_table_access),
                             Some(sym_module_base),
                             None,
                         )
-                        .as_bool()
-                        {
-                            break;
-                        }
-                        stack_frames.push(format!("{:#x}", frame.AddrPC.Offset));
                     }
+                    .as_bool();
+                    if !stepped {
+                        break;
+                    }
+                    stack_frames.push(format!("{:#x}", frame.AddrPC.Offset));
                 }
             }
             stack_frames
@@ -1640,12 +1759,12 @@ impl ProcBackend for LiveProcBackend {
                         None,
                         WAIT_CHAIN_THREAD_OPTIONS(0),
                         tid,
-                        &mut node_count,
+                        &raw mut node_count,
                         nodes.as_mut_ptr(),
-                        &mut is_cycle,
+                        &raw mut is_cycle,
                     )
-                    .is_ok()
-                };
+                }
+                .is_ok();
                 if wct_ok && node_count > 0 {
                     let ty: WCT_OBJECT_TYPE = nodes[0].ObjectType;
                     wait_reason = format!("WCT ObjectType={} (cycle={})", ty.0, is_cycle.as_bool());
@@ -1712,70 +1831,73 @@ impl ProcBackend for LiveProcBackend {
     fn list_memory_regions(&self, pid_filter: Option<u32>) -> Sys2RustResult<Vec<MemoryRegionEntry>> {
         let pid = self.effective_pid(pid_filter).unwrap_or_else(std::process::id);
         let mut out = Vec::new();
-        // SAFETY: Walks committed virtual memory regions via `VirtualQueryEx` and `GetMappedFileNameW` using stack buffers, then closes `h` on drop.
-        unsafe {
-            let Ok(h_raw) = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) else {
-                return Err(Sys2RustError::PermissionDenied {
-                    operation: "OpenProcess(PROCESS_VM_READ)",
-                    detail: format!("Cannot read virtual memory map for PID {pid}"),
-                    hint: "Run elevated or target a user-owned process".to_string(),
-                });
-            };
-            let h = OwnedHandleGuard(h_raw);
-            let mut addr = 0usize;
-            let mut mbi: MEMORY_BASIC_INFORMATION = zeroed();
-            while VirtualQueryEx(
+        // SAFETY: Opens `pid` read-only; closed by `OwnedHandleGuard`.
+        let Ok(h_raw) = (unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) }) else {
+            return Err(Sys2RustError::PermissionDenied {
+                operation: "OpenProcess(PROCESS_VM_READ)",
+                detail: format!("Cannot read virtual memory map for PID {pid}"),
+                hint: "Run elevated or target a user-owned process".to_string(),
+            });
+        };
+        let h = OwnedHandleGuard(h_raw);
+        let mut addr = 0usize;
+        // SAFETY: `MEMORY_BASIC_INFORMATION` is a plain-old-data C struct valid when zeroed.
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { zeroed() };
+        // SAFETY: `h.0` is open and `mbi` matches `size_of::<MEMORY_BASIC_INFORMATION>()`.
+        while unsafe {
+            VirtualQueryEx(
                 h.0,
                 Some(addr as *const c_void),
-                &mut mbi,
+                &raw mut mbi,
                 size_of::<MEMORY_BASIC_INFORMATION>(),
-            ) != 0
-            {
-                let state = if mbi.State == MEM_COMMIT {
-                    "MEM_COMMIT"
-                } else if mbi.State.0 == 0x2000 {
-                    "MEM_RESERVE"
-                } else {
-                    "MEM_FREE"
-                }
-                .to_string();
-                let mem_type = if mbi.Type == MEM_IMAGE {
-                    "MEM_IMAGE"
-                } else if mbi.Type == MEM_MAPPED {
-                    "MEM_MAPPED"
-                } else if mbi.Type == MEM_PRIVATE {
-                    "MEM_PRIVATE"
-                } else {
-                    "NONE"
-                }
-                .to_string();
-
-                let mut mapped = String::new();
-                if mbi.State == MEM_COMMIT && (mbi.Type == MEM_IMAGE || mbi.Type == MEM_MAPPED) {
-                    let mut buf = [0u16; MAX_PATH as usize];
-                    let len = GetMappedFileNameW(h.0, mbi.BaseAddress, &mut buf);
-                    if len > 0 {
-                        mapped = String::from_utf16_lossy(&buf[..len as usize]);
-                    }
-                }
-
-                if mbi.State == MEM_COMMIT {
-                    out.push(MemoryRegionEntry {
-                        pid,
-                        base_address: mbi.BaseAddress as u64,
-                        region_size: mbi.RegionSize as u64,
-                        state,
-                        protect: format!("{:#x}", mbi.Protect.0),
-                        mem_type,
-                        mapped_file: mapped,
-                    });
-                }
-                let next = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
-                if next <= addr || out.len() >= 2048 {
-                    break;
-                }
-                addr = next;
+            )
+        } != 0
+        {
+            let state = if mbi.State == MEM_COMMIT {
+                "MEM_COMMIT"
+            } else if mbi.State.0 == 0x2000 {
+                "MEM_RESERVE"
+            } else {
+                "MEM_FREE"
             }
+            .to_string();
+            let mem_type = if mbi.Type == MEM_IMAGE {
+                "MEM_IMAGE"
+            } else if mbi.Type == MEM_MAPPED {
+                "MEM_MAPPED"
+            } else if mbi.Type == MEM_PRIVATE {
+                "MEM_PRIVATE"
+            } else {
+                "NONE"
+            }
+            .to_string();
+
+            let mut mapped = String::new();
+            if mbi.State == MEM_COMMIT && (mbi.Type == MEM_IMAGE || mbi.Type == MEM_MAPPED) {
+                let mut buf = [0u16; MAX_PATH as usize];
+                // SAFETY: `h.0` is open, `mbi.BaseAddress` is a mapped region base, and `buf` is writable.
+                let len = unsafe { GetMappedFileNameW(h.0, mbi.BaseAddress, &mut buf) };
+                if len > 0 {
+                    mapped = String::from_utf16_lossy(&buf[..len as usize]);
+                }
+            }
+
+            if mbi.State == MEM_COMMIT {
+                out.push(MemoryRegionEntry {
+                    pid,
+                    base_address: mbi.BaseAddress as u64,
+                    region_size: mbi.RegionSize as u64,
+                    state,
+                    protect: format!("{:#x}", mbi.Protect.0),
+                    mem_type,
+                    mapped_file: mapped,
+                });
+            }
+            let next = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+            if next <= addr || out.len() >= 2048 {
+                break;
+            }
+            addr = next;
         }
         Ok(out)
     }
@@ -1788,111 +1910,127 @@ impl ProcBackend for LiveProcBackend {
             .map(|v| v.0.clone())
             .unwrap_or_else(|| format!("PID {pid}"));
 
-        // SAFETY: Queries remote PEB address via `NtQueryInformationProcess`, reads bounded `RTL_USER_PROCESS_PARAMETERS` and environment block via `ReadProcessMemory`, and closes `h` on drop.
-        unsafe {
-            let Ok(h_raw) = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) else {
-                return Err(Sys2RustError::PermissionDenied {
-                    operation: "OpenProcess(PROCESS_VM_READ)",
-                    detail: format!("Cannot inspect PEB environment for PID {pid}"),
-                    hint: "Run elevated or target a user-owned process".to_string(),
-                });
-            };
-            let h = OwnedHandleGuard(h_raw);
-            let mut pbi: ProcessBasicInfoRaw = zeroed();
-            let mut ret = 0u32;
-            let st = NtQueryInformationProcess(
+        // SAFETY: Opens `pid` read-only; closed by `OwnedHandleGuard`.
+        let Ok(h_raw) = (unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) }) else {
+            return Err(Sys2RustError::PermissionDenied {
+                operation: "OpenProcess(PROCESS_VM_READ)",
+                detail: format!("Cannot inspect PEB environment for PID {pid}"),
+                hint: "Run elevated or target a user-owned process".to_string(),
+            });
+        };
+        let h = OwnedHandleGuard(h_raw);
+        // SAFETY: `ProcessBasicInfoRaw` is a plain-old-data C struct valid when zeroed.
+        let mut pbi: ProcessBasicInfoRaw = unsafe { zeroed() };
+        let mut ret = 0u32;
+        // SAFETY: `h.0` is open and `pbi` matches `size_of::<ProcessBasicInfoRaw>()`.
+        let st = unsafe {
+            NtQueryInformationProcess(
                 h.0,
                 ProcessBasicInformation,
                 (&raw mut pbi).cast(),
-                size_of::<ProcessBasicInfoRaw>() as u32,
-                &mut ret,
-            );
-            if st.0 < 0 || pbi.peb_base_address == 0 {
-                return Err(Sys2RustError::SourceUnavailable {
-                    source_name: "NtQueryInformationProcess(ProcessBasicInformation)",
-                    detail: format!("NTSTATUS {:#010x}", st.0 as u32),
-                });
-            }
+                u32::try_from(size_of::<ProcessBasicInfoRaw>()).unwrap_or(u32::MAX),
+                &raw mut ret,
+            )
+        };
+        if st.0 < 0 || pbi.peb_base_address == 0 {
+            return Err(Sys2RustError::SourceUnavailable {
+                source_name: "NtQueryInformationProcess(ProcessBasicInformation)",
+                detail: format!("NTSTATUS {:#010x}", st.0.cast_unsigned()),
+            });
+        }
 
-            // PEB.ProcessParameters pointer is at offset 0x20 on x64
-            let mut proc_params_ptr: usize = 0;
-            let mut read_n = 0usize;
-            if ReadProcessMemory(
+        // PEB.ProcessParameters pointer is at offset 0x20 on x64
+        let mut proc_params_ptr: usize = 0;
+        let mut read_n = 0usize;
+        // SAFETY: `h.0` is open with `PROCESS_VM_READ` and `proc_params_ptr` holds `size_of::<usize>()` writable bytes.
+        let pp_ok = unsafe {
+            ReadProcessMemory(
                 h.0,
                 (pbi.peb_base_address + 0x20) as *const c_void,
                 (&raw mut proc_params_ptr).cast(),
                 size_of::<usize>(),
-                Some(&mut read_n),
+                Some(&raw mut read_n),
             )
-            .is_err()
-                || proc_params_ptr == 0
-            {
-                return Ok(Vec::new());
-            }
+        }
+        .is_ok();
+        if !pp_ok || proc_params_ptr == 0 {
+            return Ok(Vec::new());
+        }
 
-            // RTL_USER_PROCESS_PARAMETERS on x64: CurrentDirectory.DosPath at 0x38 (UNICODE_STRING), Environment at 0x80 (PWSTR)
-            let mut cur_dir_us = UnicodeString {
-                length: 0,
-                maximum_length: 0,
-                buffer: 0,
-            };
-            let _ = ReadProcessMemory(
+        // RTL_USER_PROCESS_PARAMETERS on x64: CurrentDirectory.DosPath at 0x38 (UNICODE_STRING), Environment at 0x80 (PWSTR)
+        let mut cur_dir_us = UnicodeString {
+            length: 0,
+            maximum_length: 0,
+            buffer: 0,
+        };
+        // SAFETY: `h.0` is open with `PROCESS_VM_READ` and `cur_dir_us` matches `size_of::<UnicodeString>()`.
+        let _ = unsafe {
+            ReadProcessMemory(
                 h.0,
                 (proc_params_ptr + 0x38) as *const c_void,
                 (&raw mut cur_dir_us).cast(),
                 size_of::<UnicodeString>(),
-                Some(&mut read_n),
-            );
-            let mut current_dir = String::new();
-            if cur_dir_us.buffer != 0 && cur_dir_us.length > 0 && cur_dir_us.length <= 4096 {
-                let mut cd_buf = vec![0u8; usize::from(cur_dir_us.length)];
-                if ReadProcessMemory(
+                Some(&raw mut read_n),
+            )
+        };
+        let mut current_dir = String::new();
+        if cur_dir_us.buffer != 0 && cur_dir_us.length > 0 && cur_dir_us.length <= 4096 {
+            let mut cd_buf = vec![0u8; usize::from(cur_dir_us.length)];
+            // SAFETY: `h.0` is open and `cd_buf` matches `cd_buf.len()` bytes.
+            let cd_ok = unsafe {
+                ReadProcessMemory(
                     h.0,
                     cur_dir_us.buffer as *const c_void,
                     cd_buf.as_mut_ptr().cast(),
                     cd_buf.len(),
-                    Some(&mut read_n),
+                    Some(&raw mut read_n),
                 )
-                .is_ok()
-                {
-                    current_dir = decode_utf16le_nul(&cd_buf[..read_n.min(cd_buf.len())]);
-                }
             }
+            .is_ok();
+            if cd_ok {
+                current_dir = decode_utf16le_nul(&cd_buf[..read_n.min(cd_buf.len())]);
+            }
+        }
 
-            let mut env_ptr: usize = 0;
-            let _ = ReadProcessMemory(
+        let mut env_ptr: usize = 0;
+        // SAFETY: `h.0` is open and `env_ptr` matches `size_of::<usize>()`.
+        let _ = unsafe {
+            ReadProcessMemory(
                 h.0,
                 (proc_params_ptr + 0x80) as *const c_void,
                 (&raw mut env_ptr).cast(),
                 size_of::<usize>(),
-                Some(&mut read_n),
-            );
-            let mut out = Vec::new();
-            if env_ptr != 0 {
-                let mut env_buf = vec![0u8; 32 * 1024];
-                if ReadProcessMemory(
+                Some(&raw mut read_n),
+            )
+        };
+        let mut out = Vec::new();
+        if env_ptr != 0 {
+            let mut env_buf = vec![0u8; 32 * 1024];
+            // SAFETY: `h.0` is open and `env_buf` matches `env_buf.len()` bytes.
+            let env_ok = unsafe {
+                ReadProcessMemory(
                     h.0,
                     env_ptr as *const c_void,
                     env_buf.as_mut_ptr().cast(),
                     env_buf.len(),
-                    Some(&mut read_n),
+                    Some(&raw mut read_n),
                 )
-                .is_ok()
-                {
-                    env_buf.truncate(read_n);
-                    for (k, v) in parse_peb_environment_block(&env_buf) {
-                        out.push(ProcessEnvEntry {
-                            pid,
-                            process_name: proc_name.clone(),
-                            current_dir: current_dir.clone(),
-                            env_var_name: k,
-                            env_var_value: v,
-                        });
-                    }
+            }
+            .is_ok();
+            if env_ok {
+                env_buf.truncate(read_n);
+                for (k, v) in parse_peb_environment_block(&env_buf) {
+                    out.push(ProcessEnvEntry {
+                        pid,
+                        process_name: proc_name.clone(),
+                        current_dir: current_dir.clone(),
+                        env_var_name: k,
+                        env_var_value: v,
+                    });
                 }
             }
-            Ok(out)
         }
+        Ok(out)
     }
 
     fn collect_etw_lifecycle(&self) -> Sys2RustResult<Vec<EtwLifecycleEntry>> {
@@ -1912,21 +2050,20 @@ impl ProcBackend for LiveProcBackend {
                 "[dry-run] would call TerminateProcess on PID {pid} (exit_code={exit_code})"
             ));
         }
-        // SAFETY: Opens `pid` with `PROCESS_TERMINATE`, calls `TerminateProcess`, and closes `h` on drop.
-        unsafe {
-            let h = OwnedHandleGuard(OpenProcess(PROCESS_TERMINATE, false, pid).map_err(|_| {
-                Sys2RustError::PermissionDenied {
-                    operation: "OpenProcess(PROCESS_TERMINATE)",
-                    detail: format!("Cannot open PID {pid} for termination"),
-                    hint: "Run elevated as Administrator".to_string(),
-                }
-            })?);
-            TerminateProcess(h.0, exit_code).map_err(|e| Sys2RustError::OsError {
-                api: "TerminateProcess",
-                code: e.code().0 as u32,
-                message: e.message(),
-            })?;
-        }
+        // SAFETY: Opens `pid` with `PROCESS_TERMINATE`; closed by `OwnedHandleGuard`.
+        let h = OwnedHandleGuard(unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) }.map_err(|_| {
+            Sys2RustError::PermissionDenied {
+                operation: "OpenProcess(PROCESS_TERMINATE)",
+                detail: format!("Cannot open PID {pid} for termination"),
+                hint: "Run elevated as Administrator".to_string(),
+            }
+        })?);
+        // SAFETY: `h.0` is an open handle with `PROCESS_TERMINATE`.
+        unsafe { TerminateProcess(h.0, exit_code) }.map_err(|e| Sys2RustError::OsError {
+            api: "TerminateProcess",
+            code: e.code().0.cast_unsigned(),
+            message: e.message(),
+        })?;
         Ok(format!("terminated PID {pid} with exit_code={exit_code}"))
     }
 
@@ -1935,29 +2072,29 @@ impl ProcBackend for LiveProcBackend {
         if dry_run {
             return Ok(format!("[dry-run] would call {op} on TID {tid}"));
         }
-        // SAFETY: Opens `tid` with `THREAD_SUSPEND_RESUME`, calls `SuspendThread` or `ResumeThread`, and closes `ht` on drop.
-        unsafe {
-            let ht = OwnedHandleGuard(OpenThread(THREAD_SUSPEND_RESUME, false, tid).map_err(|_| {
-                Sys2RustError::PermissionDenied {
-                    operation: "OpenThread(THREAD_SUSPEND_RESUME)",
-                    detail: format!("Cannot open TID {tid}"),
-                    hint: "Run elevated or verify thread ID".to_string(),
-                }
-            })?);
-            let prev = if suspend {
-                SuspendThread(ht.0)
-            } else {
-                ResumeThread(ht.0)
-            };
-            if prev == u32::MAX {
-                return Err(Sys2RustError::OsError {
-                    api: op,
-                    code: 0,
-                    message: format!("{op} returned -1 for TID {tid}"),
-                });
+        // SAFETY: Opens `tid` with `THREAD_SUSPEND_RESUME`; closed by `OwnedHandleGuard`.
+        let ht = OwnedHandleGuard(unsafe { OpenThread(THREAD_SUSPEND_RESUME, false, tid) }.map_err(|_| {
+            Sys2RustError::PermissionDenied {
+                operation: "OpenThread(THREAD_SUSPEND_RESUME)",
+                detail: format!("Cannot open TID {tid}"),
+                hint: "Run elevated or verify thread ID".to_string(),
             }
-            Ok(format!("{op} succeeded on TID {tid} (prev_suspend_count={prev})"))
+        })?);
+        let prev = if suspend {
+            // SAFETY: `ht.0` is an open thread handle with `THREAD_SUSPEND_RESUME`.
+            unsafe { SuspendThread(ht.0) }
+        } else {
+            // SAFETY: `ht.0` is an open thread handle with `THREAD_SUSPEND_RESUME`.
+            unsafe { ResumeThread(ht.0) }
+        };
+        if prev == u32::MAX {
+            return Err(Sys2RustError::OsError {
+                api: op,
+                code: 0,
+                message: format!("{op} returned -1 for TID {tid}"),
+            });
         }
+        Ok(format!("{op} succeeded on TID {tid} (prev_suspend_count={prev})"))
     }
 
     fn close_remote_handle(&self, pid: u32, handle: u64, dry_run: bool) -> Sys2RustResult<String> {
@@ -1966,34 +2103,37 @@ impl ProcBackend for LiveProcBackend {
                 "[dry-run] would close handle {handle:#x} in PID {pid} via DUPLICATE_CLOSE_SOURCE"
             ));
         }
-        // SAFETY: Opens `pid` with `PROCESS_DUP_HANDLE`, closes remote handle via `DuplicateHandle(DUPLICATE_CLOSE_SOURCE)`, and closes local handles via `OwnedHandleGuard`.
-        unsafe {
-            let h_proc = OwnedHandleGuard(
-                OpenProcess(windows::Win32::System::Threading::PROCESS_DUP_HANDLE, false, pid).map_err(|_| {
-                    Sys2RustError::PermissionDenied {
-                        operation: "OpenProcess(PROCESS_DUP_HANDLE)",
-                        detail: format!("Cannot duplicate/close handle in PID {pid}"),
-                        hint: "Run elevated as Administrator".to_string(),
-                    }
-                })?,
-            );
-            let mut dup_raw = HANDLE::default();
-            let res = DuplicateHandle(
+        // SAFETY: Opens `pid` with `PROCESS_DUP_HANDLE`; closed by `OwnedHandleGuard`.
+        let h_proc = OwnedHandleGuard(
+            unsafe { OpenProcess(windows::Win32::System::Threading::PROCESS_DUP_HANDLE, false, pid) }.map_err(
+                |_| Sys2RustError::PermissionDenied {
+                    operation: "OpenProcess(PROCESS_DUP_HANDLE)",
+                    detail: format!("Cannot duplicate/close handle in PID {pid}"),
+                    hint: "Run elevated as Administrator".to_string(),
+                },
+            )?,
+        );
+        // SAFETY: Pseudo-handle to current process.
+        let me = unsafe { GetCurrentProcess() };
+        let mut dup_raw = HANDLE::default();
+        // SAFETY: `h_proc.0` and `me` are open process handles and `dup_raw` receives the duplicated handle.
+        let res = unsafe {
+            DuplicateHandle(
                 h_proc.0,
                 HANDLE(handle as *mut c_void),
-                GetCurrentProcess(),
-                &mut dup_raw,
+                me,
+                &raw mut dup_raw,
                 0,
                 false,
                 DUPLICATE_CLOSE_SOURCE,
-            );
-            let _dup = OwnedHandleGuard(dup_raw);
-            res.map_err(|e| Sys2RustError::OsError {
-                api: "DuplicateHandle(DUPLICATE_CLOSE_SOURCE)",
-                code: e.code().0 as u32,
-                message: e.message(),
-            })?;
-        }
+            )
+        };
+        let _dup = OwnedHandleGuard(dup_raw);
+        res.map_err(|e| Sys2RustError::OsError {
+            api: "DuplicateHandle(DUPLICATE_CLOSE_SOURCE)",
+            code: e.code().0.cast_unsigned(),
+            message: e.message(),
+        })?;
         Ok(format!("closed handle {handle:#x} in PID {pid}"))
     }
 
@@ -2024,54 +2164,59 @@ impl ProcBackend for LiveProcBackend {
             }
         }
 
-        // SAFETY: Attaches non-terminating debugger (`DebugSetProcessKillOnExit(false)`) with RAII `DebugAttachGuard`, drains bounded `DEBUG_EVENT`s, closes event file handles via `OwnedHandleGuard`, and detaches cleanly.
-        unsafe {
-            DebugActiveProcess(pid).map_err(|_| Sys2RustError::PermissionDenied {
-                operation: "DebugActiveProcess",
-                detail: format!("Cannot attach debugger to PID {pid}"),
-                hint: "Run elevated or target a non-protected child process".to_string(),
-            })?;
-            let _detach_guard = DebugAttachGuard(pid);
-            // Prevent Windows from terminating the target process if we detach or panic.
-            let _ = DebugSetProcessKillOnExit(false);
+        // SAFETY: `pid` is validated non-self/non-system and `DebugAttachGuard` detaches on drop.
+        unsafe { DebugActiveProcess(pid) }.map_err(|_| Sys2RustError::PermissionDenied {
+            operation: "DebugActiveProcess",
+            detail: format!("Cannot attach debugger to PID {pid}"),
+            hint: "Run elevated or target a non-protected child process".to_string(),
+        })?;
+        let _detach_guard = DebugAttachGuard(pid);
+        // Prevent Windows from terminating the target process if we detach or panic.
+        // SAFETY: Debugger is attached on this thread.
+        let _ = unsafe { DebugSetProcessKillOnExit(false) };
 
-            let mut events = Vec::new();
-            let mut ev: DEBUG_EVENT = zeroed();
-            let mut saw_initial_breakpoint = false;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.clamp(20, 2000));
-            while std::time::Instant::now() < deadline && events.len() < 32 {
-                if WaitForDebugEventEx(&mut ev, 50).is_err() {
-                    break;
-                }
-                let continue_status = if ev.dwDebugEventCode == EXCEPTION_DEBUG_EVENT {
-                    let ex_code = ev.u.Exception.ExceptionRecord.ExceptionCode;
-                    if !saw_initial_breakpoint && ex_code == EXCEPTION_BREAKPOINT {
-                        saw_initial_breakpoint = true;
-                        DBG_CONTINUE
-                    } else {
-                        DBG_EXCEPTION_NOT_HANDLED
-                    }
-                } else {
-                    let _h_file = if ev.dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT {
-                        Some(OwnedHandleGuard(ev.u.CreateProcessInfo.hFile))
-                    } else if ev.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT {
-                        Some(OwnedHandleGuard(ev.u.LoadDll.hFile))
-                    } else {
-                        None
-                    };
-                    DBG_CONTINUE
-                };
-                events.push(DebugEventEntry {
-                    event_time: Utc::now(),
-                    event_type: format!("DEBUG_EVENT_{}", ev.dwDebugEventCode.0),
-                    pid: ev.dwProcessId,
-                    tid: ev.dwThreadId,
-                    address: 0,
-                    detail: "Captured via DebugActiveProcess".to_string(),
-                });
-                let _ = ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, continue_status);
+        let mut events = Vec::new();
+        // SAFETY: `DEBUG_EVENT` is a plain-old-data C union/struct valid when zeroed before `WaitForDebugEventEx`.
+        let mut ev: DEBUG_EVENT = unsafe { zeroed() };
+        let mut saw_initial_breakpoint = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.clamp(20, 2000));
+        while std::time::Instant::now() < deadline && events.len() < 32 {
+            // SAFETY: `ev` is writable and receives the next debug event for the attached debugger.
+            if unsafe { WaitForDebugEventEx(&raw mut ev, 50) }.is_err() {
+                break;
             }
-            Ok(events)
+            let continue_status = if ev.dwDebugEventCode == EXCEPTION_DEBUG_EVENT {
+                // SAFETY: `dwDebugEventCode == EXCEPTION_DEBUG_EVENT` selects `ev.u.Exception`.
+                let ex_code = unsafe { ev.u.Exception.ExceptionRecord.ExceptionCode };
+                if !saw_initial_breakpoint && ex_code == EXCEPTION_BREAKPOINT {
+                    saw_initial_breakpoint = true;
+                    DBG_CONTINUE
+                } else {
+                    DBG_EXCEPTION_NOT_HANDLED
+                }
+            } else {
+                let _h_file = if ev.dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT {
+                    // SAFETY: `dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT` selects `ev.u.CreateProcessInfo`.
+                    Some(OwnedHandleGuard(unsafe { ev.u.CreateProcessInfo.hFile }))
+                } else if ev.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT {
+                    // SAFETY: `dwDebugEventCode == LOAD_DLL_DEBUG_EVENT` selects `ev.u.LoadDll`.
+                    Some(OwnedHandleGuard(unsafe { ev.u.LoadDll.hFile }))
+                } else {
+                    None
+                };
+                DBG_CONTINUE
+            };
+            events.push(DebugEventEntry {
+                event_time: Utc::now(),
+                event_type: format!("DEBUG_EVENT_{}", ev.dwDebugEventCode.0),
+                pid: ev.dwProcessId,
+                tid: ev.dwThreadId,
+                address: 0,
+                detail: "Captured via DebugActiveProcess".to_string(),
+            });
+            // SAFETY: Continues the debug event identified by `ev.dwProcessId`/`ev.dwThreadId`.
+            let _ = unsafe { ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, continue_status) };
         }
+        Ok(events)
     }
 }

@@ -9,11 +9,12 @@ use clap::{Args, Parser, Subcommand};
 use guap_export::{ExportFormat, write_custody_manifest_json};
 use guap_mcp::PolicyMode;
 use guap_table::{GuapQuery, TableProvider, TableQuery};
-use sys2rust_core::{Sys2RustConfig, check_availability, init_logging};
+use sys2rust_core::{Sys2RustConfig, init_logging};
 use sys2rust_hw::{all_hw_providers, default_hw_backend};
 use sys2rust_mcp::{
     build_sys2rust_registry, create_synthetic_gac_dir, print_tools_manifest_json, serve_mcp_stdio_with_rollback_dir,
 };
+use sys2rust_os::check_availability;
 use sys2rust_pe::{
     PeTargetSource, all_pe_providers,
     dotnet::{extract_dotnet_resources, parse_dotnet_metadata},

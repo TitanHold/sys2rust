@@ -168,9 +168,9 @@ fn build_ico_or_cur(
     let mut ico = Vec::with_capacity(header_size.checked_add(total_payload)?);
     ico.extend_from_slice(&0u16.to_le_bytes());
     ico.extend_from_slice(&(if is_cursor { 2u16 } else { 1u16 }).to_le_bytes());
-    ico.extend_from_slice(&(slices.len() as u16).to_le_bytes());
+    ico.extend_from_slice(&u16::try_from(slices.len()).unwrap_or(u16::MAX).to_le_bytes());
 
-    let mut cur_offset = header_size as u32;
+    let mut cur_offset = u32::try_from(header_size).unwrap_or(u32::MAX);
     let mut dims = Vec::new();
     let mut max_bpp = 0u16;
     let mut has_png = false;
@@ -198,9 +198,10 @@ fn build_ico_or_cur(
         ico.push(s.reserved);
         ico.extend_from_slice(&s.field1.to_le_bytes());
         ico.extend_from_slice(&s.field2.to_le_bytes());
-        ico.extend_from_slice(&(s.payload.len() as u32).to_le_bytes());
+        let payload_len = u32::try_from(s.payload.len()).unwrap_or(u32::MAX);
+        ico.extend_from_slice(&payload_len.to_le_bytes());
         ico.extend_from_slice(&cur_offset.to_le_bytes());
-        cur_offset = cur_offset.saturating_add(s.payload.len() as u32);
+        cur_offset = cur_offset.saturating_add(payload_len);
     }
 
     for s in &slices {
@@ -219,7 +220,7 @@ fn build_ico_or_cur(
     Some(IconGroupEntry {
         source_file: source_file.to_string(),
         group_id: group_entry.resource_name_or_id.clone(),
-        icon_count: slices.len() as u16,
+        icon_count: u16::try_from(slices.len()).unwrap_or(u16::MAX),
         dimensions: dims.join(", "),
         bit_depth: max_bpp,
         format,
@@ -266,7 +267,7 @@ mod tests {
                 language_id: 1033,
                 rva: 0x1000,
                 file_offset: Some(0x200),
-                size_bytes: icon_bytes.len() as u32,
+                size_bytes: u32::try_from(icon_bytes.len()).unwrap_or(u32::MAX),
                 detected_mime: "image/x-icon".to_string(),
                 sha256: String::new(),
                 data: icon_bytes,
@@ -279,7 +280,7 @@ mod tests {
                 language_id: 1033,
                 rva: 0x2000,
                 file_offset: Some(0x400),
-                size_bytes: grp.len() as u32,
+                size_bytes: u32::try_from(grp.len()).unwrap_or(u32::MAX),
                 detected_mime: "image/x-icon".to_string(),
                 sha256: String::new(),
                 data: grp,

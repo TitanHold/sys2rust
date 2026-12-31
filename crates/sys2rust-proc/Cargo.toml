@@ -12,6 +12,7 @@ description = "13 Windows process, thread, DLL, handle/open-file (pipe-safe), he
 
 [dependencies]
 sys2rust-core.workspace = true
+sys2rust-os.workspace = true
 guap-table.workspace = true
 guap-mcp.workspace = true
 anyhow.workspace = true

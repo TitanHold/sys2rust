@@ -113,7 +113,7 @@ impl MockHwBackend {
         let push_struct = |buf: &mut Vec<u8>, stype: u8, body: &[u8], strings: &[&str]| {
             let start = buf.len();
             buf.push(stype);
-            buf.push((body.len() + 2) as u8);
+            buf.push(u8::try_from(body.len() + 2).expect("SMBIOS body fits u8"));
             buf.extend_from_slice(body);
             if strings.is_empty() {
                 buf.extend_from_slice(&[0, 0]);
@@ -186,7 +186,7 @@ impl MockHwBackend {
         push_struct(&mut stream, 127, &[0, 0], &[]);
 
         let mut raw = vec![0, 3, 7, 0];
-        raw.extend_from_slice(&(stream.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&u32::try_from(stream.len()).expect("stream fits u32").to_le_bytes());
         raw.extend_from_slice(&stream);
         raw
     }
@@ -197,7 +197,7 @@ impl MockHwBackend {
             let total = 36 + payload.len();
             let mut b = vec![0u8; total];
             b[0..4].copy_from_slice(sig);
-            b[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+            b[4..8].copy_from_slice(&u32::try_from(total).expect("SDT fits u32").to_le_bytes());
             b[8] = rev;
             b[10..16].copy_from_slice(b"GUAP  ");
             b[16..24].copy_from_slice(b"SYS2RUST");

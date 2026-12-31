@@ -1,7 +1,7 @@
-#![deny(unsafe_op_in_unsafe_fn)]
-
 use std::ffi::c_void;
-use std::mem::{align_of, size_of};
+use std::mem::size_of;
+
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 /// 8-byte aligned byte buffer backed by `Vec<u64>` for Win32 FFI variable-length structures.
 ///
@@ -61,117 +61,43 @@ impl AlignedBuf {
         self.words.as_mut_ptr().cast::<u8>()
     }
 
-    /// Returns a shared byte slice of length `self.byte_len()`.
-    #[allow(unsafe_code)]
+    /// Returns a shared byte slice of length `self.byte_len()` via `zerocopy::IntoBytes`.
     pub fn as_bytes(&self) -> &[u8] {
         if self.byte_len == 0 {
             return &[];
         }
-        // SAFETY: `words` owns at least `byte_len` initialized bytes (`words.len() * 8 >= byte_len`).
-        unsafe { std::slice::from_raw_parts(self.as_ptr(), self.byte_len) }
+        &self.words.as_slice().as_bytes()[..self.byte_len]
     }
 
-    /// Returns a mutable byte slice of length `self.byte_len()`.
-    #[allow(unsafe_code)]
+    /// Returns a mutable byte slice of length `self.byte_len()` via `zerocopy::IntoBytes`.
     pub fn as_bytes_mut(&mut self) -> &mut [u8] {
         if self.byte_len == 0 {
             return &mut [];
         }
-        // SAFETY: `words` uniquely owns at least `byte_len` initialized bytes.
-        unsafe { std::slice::from_raw_parts_mut(self.as_mut_ptr(), self.byte_len) }
+        &mut self.words.as_mut_slice().as_mut_bytes()[..self.byte_len]
     }
 
-    /// Interprets the start of the buffer as `&T` after checking alignment and length.
-    ///
-    /// # Safety
-    /// Caller must ensure the bytes in `0..size_of::<T>()` represent a valid initialized `T`.
-    #[allow(unsafe_code)]
-    pub unsafe fn as_ref<T>(&self) -> Option<&T> {
-        // SAFETY: Caller upholds validity of `T`; bounds and alignment are checked by `as_ref_with_len`.
-        unsafe { self.as_ref_with_len(self.byte_len) }
+    /// Interprets bytes starting at `byte_offset` as a checked `&T` using `zerocopy` (zero `unsafe`).
+    pub fn read_pod<T: FromBytes + Immutable + KnownLayout>(&self, byte_offset: usize) -> Option<&T> {
+        let tail = self.as_bytes().get(byte_offset..)?;
+        T::ref_from_prefix(tail).ok().map(|(val, _)| val)
     }
 
-    /// Interprets the start of the buffer as `&T`, bounded by `valid_bytes <= self.byte_len()`.
-    ///
-    /// # Safety
-    /// Caller must ensure the bytes in `0..size_of::<T>()` represent a valid initialized `T`.
-    #[allow(unsafe_code)]
-    pub unsafe fn as_ref_with_len<T>(&self, valid_bytes: usize) -> Option<&T> {
-        let bound = valid_bytes.min(self.byte_len);
-        if align_of::<T>() > align_of::<u64>() || size_of::<T>() > bound {
-            return None;
-        }
-        let ptr = self.words.as_ptr().cast::<T>();
-        if !(ptr as usize).is_multiple_of(align_of::<T>()) {
-            return None;
-        }
-        // SAFETY: Pointer is non-null, aligned for `T`, and `size_of::<T>() <= bound <= capacity_bytes()`.
-        Some(unsafe { &*ptr })
-    }
-
-    /// Interprets the start of the buffer as `&mut T` after checking alignment and length.
-    ///
-    /// # Safety
-    /// Caller must ensure the bytes in `0..size_of::<T>()` are valid for mutable access as `T`.
-    #[allow(unsafe_code)]
-    pub unsafe fn as_mut<T>(&mut self) -> Option<&mut T> {
-        if align_of::<T>() > align_of::<u64>() || size_of::<T>() > self.byte_len {
-            return None;
-        }
-        let ptr = self.words.as_mut_ptr().cast::<T>();
-        if !(ptr as usize).is_multiple_of(align_of::<T>()) {
-            return None;
-        }
-        // SAFETY: Pointer is non-null, uniquely borrowed, aligned for `T`, and within `byte_len`.
-        Some(unsafe { &mut *ptr })
-    }
-
-    /// Interprets the start of the buffer as a checked `&[T]` of `count` elements.
-    ///
-    /// # Safety
-    /// Caller must ensure all `count` elements at offset 0 are valid initialized `T` values.
-    #[allow(unsafe_code)]
-    pub unsafe fn as_slice<T>(&self, count: usize) -> Option<&[T]> {
-        // SAFETY: Delegated to `as_slice_at_with_len` with checked bounds.
-        unsafe { self.as_slice_at_with_len(0, count, self.byte_len) }
-    }
-
-    /// Interprets bytes starting at `byte_offset` as a checked `&[T]` of `count` elements.
-    ///
-    /// # Safety
-    /// Caller must ensure all `count` elements at `byte_offset` are valid initialized `T` values.
-    #[allow(unsafe_code)]
-    pub unsafe fn as_slice_at<T>(&self, byte_offset: usize, count: usize) -> Option<&[T]> {
-        // SAFETY: Delegated to `as_slice_at_with_len` with checked bounds.
-        unsafe { self.as_slice_at_with_len(byte_offset, count, self.byte_len) }
-    }
-
-    /// Interprets bytes starting at `byte_offset` as a checked `&[T]` of `count` elements
-    /// bounded by `valid_bytes <= self.byte_len()`.
-    ///
-    /// # Safety
-    /// Caller must ensure all `count` elements at `byte_offset` are valid initialized `T` values.
-    #[allow(unsafe_code)]
-    pub unsafe fn as_slice_at_with_len<T>(&self, byte_offset: usize, count: usize, valid_bytes: usize) -> Option<&[T]> {
-        let bound = valid_bytes.min(self.byte_len);
-        if align_of::<T>() > align_of::<u64>() || !byte_offset.is_multiple_of(align_of::<T>()) {
-            return None;
-        }
-        let byte_size = count.checked_mul(size_of::<T>())?;
-        let end = byte_offset.checked_add(byte_size)?;
-        if end > bound {
-            return None;
-        }
+    /// Interprets bytes starting at `byte_offset` as a checked `&[T]` of `count` elements using `zerocopy` (zero `unsafe`).
+    pub fn read_pod_slice<T: FromBytes + Immutable>(&self, byte_offset: usize, count: usize) -> Option<&[T]> {
+        let tail = self.as_bytes().get(byte_offset..)?;
         if count == 0 {
             return Some(&[]);
         }
-        // SAFETY: `byte_offset <= end <= bound <= capacity_bytes()` and alignment is verified above.
-        let ptr = unsafe { self.as_ptr().add(byte_offset) }.cast::<T>();
-        if !(ptr as usize).is_multiple_of(align_of::<T>()) {
-            return None;
-        }
-        // SAFETY: Aligned, non-null, and covers `count * size_of::<T>()` initialized bytes.
-        Some(unsafe { std::slice::from_raw_parts(ptr, count) })
+        let byte_size = count.checked_mul(size_of::<T>())?;
+        let slice_bytes = tail.get(..byte_size)?;
+        <[T]>::ref_from_bytes_with_elems(slice_bytes, count).ok()
+    }
+
+    /// Interprets bytes starting at `byte_offset` as a checked `&mut T` using `zerocopy` (zero `unsafe`).
+    pub fn write_pod<T: FromBytes + IntoBytes + KnownLayout>(&mut self, byte_offset: usize) -> Option<&mut T> {
+        let tail = self.as_bytes_mut().get_mut(byte_offset..)?;
+        T::mut_from_prefix(tail).ok().map(|(val, _)| val)
     }
 
     /// Validates that an internal pointer returned by a Win32 API (e.g. `UNICODE_STRING.Buffer`)
@@ -273,55 +199,12 @@ impl AlignedU16Buf {
         &mut self.units
     }
 
-    /// Returns a shared byte slice of length `self.byte_len()`.
-    #[allow(unsafe_code)]
+    /// Returns a shared byte slice of length `self.byte_len()` via `zerocopy::IntoBytes`.
     pub fn as_bytes(&self) -> &[u8] {
         if self.byte_len == 0 {
             return &[];
         }
-        // SAFETY: `units` owns at least `byte_len` initialized bytes.
-        unsafe { std::slice::from_raw_parts(self.as_ptr(), self.byte_len) }
-    }
-
-    /// Interprets the start of the buffer as `&T` (only for types with `align_of::<T>() <= 2`).
-    ///
-    /// # Safety
-    /// Caller must ensure the bytes in `0..size_of::<T>()` represent a valid initialized `T`.
-    #[allow(unsafe_code)]
-    pub unsafe fn as_ref<T>(&self) -> Option<&T> {
-        if align_of::<T>() > align_of::<u16>() || size_of::<T>() > self.byte_len {
-            return None;
-        }
-        let ptr = self.units.as_ptr().cast::<T>();
-        if !(ptr as usize).is_multiple_of(align_of::<T>()) {
-            return None;
-        }
-        // SAFETY: Alignment <= 2 and `size_of::<T>() <= byte_len`.
-        Some(unsafe { &*ptr })
-    }
-
-    /// Interprets the start of the buffer as a checked `&[T]` (only for `align_of::<T>() <= 2`).
-    ///
-    /// # Safety
-    /// Caller must ensure all `count` elements are valid initialized `T` values.
-    #[allow(unsafe_code)]
-    pub unsafe fn as_slice<T>(&self, count: usize) -> Option<&[T]> {
-        if align_of::<T>() > align_of::<u16>() {
-            return None;
-        }
-        let byte_size = count.checked_mul(size_of::<T>())?;
-        if byte_size > self.byte_len {
-            return None;
-        }
-        if count == 0 {
-            return Some(&[]);
-        }
-        let ptr = self.units.as_ptr().cast::<T>();
-        if !(ptr as usize).is_multiple_of(align_of::<T>()) {
-            return None;
-        }
-        // SAFETY: Alignment <= 2 and `count * size_of::<T>() <= byte_len`.
-        Some(unsafe { std::slice::from_raw_parts(ptr, count) })
+        &self.units.as_slice().as_bytes()[..self.byte_len]
     }
 
     /// Copies a UTF-16LE string starting at `byte_offset` into a NUL-terminated `Vec<u16>`.
@@ -370,78 +253,47 @@ fn copy_utf16_le_nul(bytes: &[u8]) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::mem::align_of;
 
     #[repr(C)]
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, KnownLayout, Immutable)]
     struct SamplePair {
         a: u32,
+        _pad: u32,
         b: u64,
     }
 
-    #[repr(C, align(16))]
-    struct OverAligned([u8; 16]);
-
     #[test]
-    #[allow(unsafe_code)]
-    fn aligned_buf_enforces_alignment_bounds_and_overflow() {
+    fn aligned_buf_zerocopy_pod_read_write_and_bounds() {
         let mut buf = AlignedBuf::zeroed(size_of::<SamplePair>() * 2 + 3);
         assert_eq!((buf.as_ptr() as usize) % align_of::<u64>(), 0);
         assert_eq!(buf.byte_len(), size_of::<SamplePair>() * 2 + 3);
         assert!(buf.capacity_bytes() >= buf.byte_len());
 
-        // Write via as_mut
         {
-            // SAFETY: `SamplePair` is plain-old-data (`u32`, `u64`) valid when zero-initialized.
-            let first = unsafe { buf.as_mut::<SamplePair>() }.expect("first fits");
+            let first = buf.write_pod::<SamplePair>(0).expect("first fits");
             first.a = 0x1122_3344;
             first.b = 0x5566_7788_99AA_BBCC;
         }
-        // SAFETY: `buf` starts with an initialized `SamplePair`.
-        let read_back = unsafe { buf.as_ref::<SamplePair>() }.expect("read back");
+        let read_back = buf.read_pod::<SamplePair>(0).expect("read back");
         assert_eq!(read_back.a, 0x1122_3344);
         assert_eq!(read_back.b, 0x5566_7788_99AA_BBCC);
 
-        // Slice bounds checks: 2 fits, 3 fails, overflow fails, unaligned offset fails
-        // SAFETY: `buf` holds two zero-initialized `SamplePair` elements.
-        assert_eq!(unsafe { buf.as_slice::<SamplePair>(2) }.unwrap().len(), 2);
-        // SAFETY: Out-of-bounds count returns `None` before forming a slice.
-        assert!(unsafe { buf.as_slice::<SamplePair>(3) }.is_none());
-        // SAFETY: Overflowing count returns `None` before forming a slice.
-        assert!(unsafe { buf.as_slice::<SamplePair>(usize::MAX) }.is_none());
-        // SAFETY: Unaligned offset returns `None` before forming a slice.
-        assert!(unsafe { buf.as_slice_at::<SamplePair>(4, 1) }.is_none());
-        // SAFETY: Overflowing offset returns `None` before forming a slice.
-        assert!(unsafe { buf.as_slice_at::<SamplePair>(usize::MAX - 2, 1) }.is_none());
+        assert_eq!(buf.read_pod_slice::<SamplePair>(0, 2).unwrap().len(), 2);
+        assert!(buf.read_pod_slice::<SamplePair>(0, 3).is_none());
+        assert!(buf.read_pod_slice::<SamplePair>(0, usize::MAX).is_none());
+        assert!(buf.read_pod_slice::<SamplePair>(4, 1).is_none());
+        assert!(buf.read_pod_slice::<SamplePair>(usize::MAX - 2, 1).is_none());
 
-        // Valid-bytes truncation rejects out-of-range reads
-        // SAFETY: Truncated `valid_bytes` returns `None` before dereferencing.
-        assert!(unsafe { buf.as_ref_with_len::<SamplePair>(size_of::<SamplePair>() - 1) }.is_none());
-        // SAFETY: Truncated `valid_bytes` returns `None` before forming a 2-element slice.
-        assert!(unsafe { buf.as_slice_at_with_len::<SamplePair>(0, 2, size_of::<SamplePair>()) }.is_none());
-        // SAFETY: First `SamplePair` fits within `size_of::<SamplePair>()` initialized bytes.
-        let one_slice = unsafe { buf.as_slice_at_with_len::<SamplePair>(0, 1, size_of::<SamplePair>()) };
-        assert_eq!(one_slice.unwrap().len(), 1);
-
-        // Over-aligned type (> 8) is rejected cleanly
-        let big = AlignedBuf::zeroed(64);
-        // SAFETY: Alignment > 8 is rejected with `None` before dereferencing.
-        assert!(unsafe { big.as_ref::<OverAligned>() }.is_none());
-        // SAFETY: Alignment > 8 is rejected with `None` before forming a slice.
-        assert!(unsafe { big.as_slice::<OverAligned>(1) }.is_none());
-
-        // Zero-length count returns empty slice
         let empty = AlignedBuf::zeroed(0);
         assert!(empty.is_empty());
-        // SAFETY: Zero-element slice is always valid for any `T` with `align_of::<T>() <= 8`.
-        assert_eq!(unsafe { empty.as_slice::<u64>(0) }.unwrap().len(), 0);
-        // SAFETY: Empty buffer returns `None` before dereferencing.
-        assert!(unsafe { empty.as_ref::<u64>() }.is_none());
+        assert_eq!(empty.read_pod_slice::<u64>(0, 0).unwrap().len(), 0);
+        assert!(empty.read_pod::<u64>(0).is_none());
     }
 
     #[test]
     fn aligned_buf_utf16_copy_handles_odd_offset_missing_nul_and_oob() {
         let mut buf = AlignedBuf::zeroed(32);
-        // Place "Hi" UTF-16LE at odd byte offset 3 (no NUL at buffer end test too)
         let bytes = buf.as_bytes_mut();
         let hi: Vec<u8> = "Hi\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
         bytes[3..3 + hi.len()].copy_from_slice(&hi);
@@ -449,14 +301,12 @@ mod tests {
         let copied = buf.read_utf16_nul(3).expect("odd offset utf16 copy succeeds");
         assert_eq!(copied, vec![b'H' as u16, b'i' as u16, 0]);
 
-        // Unterminated UTF-16LE at end of buffer still gets NUL-terminated safely
         let mut unterminated = AlignedBuf::zeroed(5);
         let ab: Vec<u8> = "AB".encode_utf16().flat_map(u16::to_le_bytes).collect();
         unterminated.as_bytes_mut()[1..5].copy_from_slice(&ab);
         let copied_u = unterminated.read_utf16_nul(1).unwrap();
         assert_eq!(copied_u, vec![b'A' as u16, b'B' as u16, 0]);
 
-        // OOB returns None
         assert!(buf.read_utf16_nul(32).is_none());
         assert!(buf.read_utf16_nul(999).is_none());
     }
@@ -467,33 +317,20 @@ mod tests {
         let pair_bytes: Vec<u8> = [0x0409u16, 0x04B0u16].into_iter().flat_map(u16::to_le_bytes).collect();
         buf.as_bytes_mut()[5..9].copy_from_slice(&pair_bytes);
 
-        // Odd interior pointer safely copied via read_u16_from_ptr
         let ptr = (buf.as_ptr() as usize + 5) as *const c_void;
         assert_eq!(buf.read_u16_from_ptr(ptr, 2), Some(vec![0x0409, 0x04B0]));
-        // Out-of-bounds unit count rejected
         assert!(buf.read_u16_from_ptr(ptr, 10).is_none());
-        // Overflow rejected
         assert!(buf.read_u16_from_ptr(ptr, usize::MAX).is_none());
-        // Pointer outside buffer rejected
         assert!(buf.read_u16_from_ptr(std::ptr::null(), 1).is_none());
         let outside = (buf.as_ptr() as usize).wrapping_sub(4) as *const c_void;
         assert!(buf.read_u16_from_ptr(outside, 1).is_none());
 
-        // AlignedU16Buf alignment & bounds checks
         let mut u16_buf = AlignedU16Buf::zeroed(10);
         assert_eq!((u16_buf.as_ptr() as usize) % align_of::<u16>(), 0);
         u16_buf.as_u16_slice_mut()[0] = b'O' as u16;
         u16_buf.as_u16_slice_mut()[1] = b'K' as u16;
         u16_buf.as_u16_slice_mut()[2] = 0;
         assert_eq!(u16_buf.read_utf16_nul(0), Some(vec![b'O' as u16, b'K' as u16, 0]));
-        #[allow(unsafe_code)]
-        {
-            // SAFETY: `align_of::<u32>() > 2` is rejected with `None` before dereferencing.
-            assert!(unsafe { u16_buf.as_ref::<u32>() }.is_none());
-            // SAFETY: `u16_buf` owns 5 initialized `u16` elements (10 bytes).
-            assert_eq!(unsafe { u16_buf.as_slice::<u16>(5) }.unwrap().len(), 5);
-            // SAFETY: Out-of-bounds count 6 returns `None` before forming a slice.
-            assert!(unsafe { u16_buf.as_slice::<u16>(6) }.is_none());
-        }
+        assert_eq!(u16_buf.as_bytes().len(), 10);
     }
 }

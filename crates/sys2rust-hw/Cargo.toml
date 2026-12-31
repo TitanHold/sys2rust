@@ -12,6 +12,7 @@ description = "10 Windows hardware, service, driver, device, Task Scheduler, WMI
 
 [dependencies]
 sys2rust-core.workspace = true
+sys2rust-os.workspace = true
 guap-table.workspace = true
 guap-mcp.workspace = true
 roxmltree.workspace = true
