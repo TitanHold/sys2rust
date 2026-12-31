@@ -5,6 +5,9 @@ Releases follow **GUAP Policy G10** (`YYYY.MM.DD-<h4>` Git tags; Cargo SemVer `Y
 
 ## [Unreleased]
 
+### Removed
+- **Win32 Desktop UI Retirement (`sys2rust-win32`, `guap-gui-win32`)**: Removed `crates/sys2rust-win32` and the `guap-gui-win32` dependency, consolidating desktop launching (`sys2rust gui`, keeping `--iced` as a compatibility flag), packaging manifests, and CI/release workflows onto `sys2rust-iced` (`iced 0.14` with `tiny-skia` software rendering). Non-GUI Win32/OS inspection backends in `sys2rust-{os,hw,proc,shell}` remain intact.
+
 ### Added & Changed
 - **MSRV Alignment (`1.92`)**: Aligned declared `rust-version` and current docs from `1.89` to `1.92` to match resolved `rfd 0.18.0` (`rust-version = "1.92"`).
 - **Compensating `guap/rollback` & `--rollback-dir <PATH>`**: Implemented `ActionCommand::rollback()` across **16 restorable** mutating actions (`hw_service_control`, `hw_device_control`, `hw_task_control`, `hw_codec_control`, `proc_thread_control`, and 11 `shell_*` configuration actions), while the **6 irreversible** actions (`proc_terminate`, `proc_close_handle`, `proc_debug_attach`, `shell_uninstall_run`, `shell_com_clean_orphan`, `shell_privacy_audit_clean`) emit `restorable: false` snapshots. Added `--rollback-dir <PATH>` on `sys2rust-mcp` for persistent `*.rollback.json` receipts and `guap/rollback` dispatch advertising `capabilities.experimental.guapRollback = true` with `-32003` policy precedence before `-32602` JSON Schema validation.

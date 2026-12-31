@@ -15,7 +15,6 @@ body:
       label: Affected Surface
       options:
         - CLI (`sys2rust`)
-        - Win32 GUI (`sys2rust-win32`)
         - Iced GUI (`sys2rust-iced`)
         - MCP Server (`sys2rust-mcp`)
         - PE/.NET Parser (`sys2rust-pe`)

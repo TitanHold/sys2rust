@@ -117,7 +117,7 @@ enum Commands {
     },
     /// Run or inspect the JSON-RPC 2.0 (2024-11-05) stdio MCP server
     Mcp(McpArgs),
-    /// Launch the desktop GUI (Win32 native by default, or --iced)
+    /// Launch the cross-platform Iced 0.14 desktop GUI
     Gui(GuiArgs),
     /// Execute a registered ActionCommand under policy gates
     Action(ActionArgs),
@@ -303,7 +303,7 @@ struct McpArgs {
 
 #[derive(Args, Debug)]
 struct GuiArgs {
-    /// Launch cross-platform Iced 0.14 GUI instead of native Win32 GUI
+    /// Launch the cross-platform Iced 0.14 GUI (compatibility no-op; Iced is the sole GUI)
     #[arg(long)]
     iced: bool,
 }
@@ -416,15 +416,9 @@ fn maybe_extract_pe(sub: &PeSub, target: &Path) -> Result<()> {
     Ok(())
 }
 
-fn launch_sibling_gui(iced: bool) -> Result<()> {
-    let exe_name = if iced {
-        if cfg!(windows) {
-            "sys2rust-iced.exe"
-        } else {
-            "sys2rust-iced"
-        }
-    } else if cfg!(windows) {
-        "sys2rust-win32.exe"
+fn launch_sibling_gui() -> Result<()> {
+    let exe_name = if cfg!(windows) {
+        "sys2rust-iced.exe"
     } else {
         "sys2rust-iced"
     };
@@ -453,7 +447,7 @@ fn run_cli(cli: Cli) -> Result<()> {
     let cfg = build_config(&cli);
 
     let Some(command) = cli.command.as_ref() else {
-        return launch_sibling_gui(false);
+        return launch_sibling_gui();
     };
 
     match command {
@@ -552,7 +546,10 @@ fn run_cli(cli: Cli) -> Result<()> {
             }
             serve_mcp_stdio_with_rollback_dir(policy, &cfg, args.rollback_dir.as_deref())
         }
-        Commands::Gui(args) => launch_sibling_gui(args.iced),
+        Commands::Gui(args) => {
+            let _ = args.iced;
+            launch_sibling_gui()
+        }
         Commands::Action(args) => {
             let policy = PolicyMode::from_flags(cli.allow_mutating, cli.dry_run_only);
             let reg = build_sys2rust_registry(policy, &cfg);

@@ -9,7 +9,7 @@ winget validate --manifest .\packaging\winget\manifests\t\TitanHold\sys2rust\0.1
 wingetcreate submit .\packaging\winget\manifests\t\TitanHold\sys2rust\0.1.0
 ```
 
-Installed portable command aliases: `sys2rust`, `sys2rust-win32`, `sys2rust-iced`, `sys2rust-mcp`.
+Installed portable command aliases: `sys2rust`, `sys2rust-iced`, `sys2rust-mcp`.
 
 ## 2. Homebrew (`Linux`; macOS is currently not supported for the time being)
 

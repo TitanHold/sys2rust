@@ -12,7 +12,7 @@ The workspace consists of 10 modular crates under `crates/`:
 - `sys2rust-report`: Multi-format reporting and SHA-256/512 Merkle chain-of-custody manifests.
 - `sys2rust-mcp`: Policy-gated JSON-RPC 2.0 stdio MCP server (`ReadOnlyOnly` default).
 - `sys2rust-cli`: `clap` 4.6 derive CLI (`sys2rust`).
-- `sys2rust-win32` & `sys2rust-iced`: Dual desktop GUI hosts built on `guap-gui-win32` and `guap-gui-iced`.
+- `sys2rust-iced`: Cross-platform Iced 0.14 (`tiny-skia`) desktop GUI host built on `guap-gui-iced`.
 
 ## Safety & Scope Rules
 - **No DLL Injection / API Hooking**: Never introduce `CreateRemoteThread`, `NtCreateThreadEx`, `QueueUserAPC`, `SetWindowsHookExW`, or `WriteProcessMemory` code injection.
