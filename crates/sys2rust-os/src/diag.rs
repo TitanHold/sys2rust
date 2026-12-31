@@ -1,9 +1,9 @@
-use sys2rust_core::{AvailabilityReport, ElevationStatus, PrivilegeInfo};
+use sys2rust_core::{AvailabilityReport, ElevationStatus};
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub fn check_elevation() -> ElevationStatus {
-    use sys2rust_core::AlignedBuf;
+    use sys2rust_core::{AlignedBuf, PrivilegeInfo};
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Security::{
         GetTokenInformation, LUID_AND_ATTRIBUTES, LookupPrivilegeNameW, SE_PRIVILEGE_ENABLED, TOKEN_ELEVATION,
