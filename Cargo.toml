@@ -10,7 +10,6 @@ members = [
     "crates/sys2rust-report",
     "crates/sys2rust-mcp",
     "crates/sys2rust-cli",
-    "crates/sys2rust-win32",
     "crates/sys2rust-iced",
 ]
 
@@ -26,7 +25,6 @@ authors = ["Sys2Rust Contributors", "GUAP Contributors"]
 [workspace.dependencies]
 guap-table = { path = "../guap-kit/crates/guap-table" }
 guap-export = { path = "../guap-kit/crates/guap-export" }
-guap-gui-win32 = { path = "../guap-kit/crates/guap-gui-win32" }
 guap-gui-iced = { path = "../guap-kit/crates/guap-gui-iced" }
 guap-mcp = { path = "../guap-kit/crates/guap-mcp" }
 
@@ -56,7 +54,6 @@ dirs = "7.0"
 ctrlc = "3.5"
 tempfile = "3.27"
 walkdir = "2.5"
-embed-resource = "3.0"
 zerocopy = { version = "0.8.63", features = ["derive"] }
 proptest = "1.12.0"
 

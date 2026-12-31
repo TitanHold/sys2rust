@@ -5,7 +5,7 @@ Part of the **GUAP** Ecosystem (`guap.ca`) • [**Project Hub & Web Documentatio
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Rust: 2024](https://img.shields.io/badge/Rust-2024%20(1.92%2B)-orange.svg)](Cargo.toml)
 [![Workspace: 10 Crates](https://img.shields.io/badge/Workspace-10%20Crates-emerald.svg)](Cargo.toml)
-[![GUI: WinSafe Win32 + Iced 0.14](https://img.shields.io/badge/GUI-WinSafe%20Win32%20%2B%20Iced%200.14-cyan.svg)](crates/sys2rust-win32)
+[![GUI: Iced 0.14 (tiny-skia)](https://img.shields.io/badge/GUI-Iced%200.14%20(tiny--skia)-cyan.svg)](crates/sys2rust-iced)
 [![MCP: stdio JSON-RPC](https://img.shields.io/badge/MCP-stdio%20JSON--RPC%202.0-purple.svg)](crates/sys2rust-mcp)
 
 > [!WARNING]
@@ -20,16 +20,15 @@ Ready-to-submit **WinGet** & **Linux Homebrew** manifests live in [`packaging/`]
 
 - **Initial v1 Alpha Release (`2026.12.20-d4ab`)**: [Sys2Rust v1 Alpha (2026.12.20-d4ab)](https://github.com/TitanHold/sys2rust/releases/tag/2026.12.20-d4ab) *(Windows `x86_64` static CRT + Linux `x86_64`; clean-OS Windows Sandbox verified in `gate-20261215092540`)*.
 
-| Native Win32 (`sys2rust-win32.exe`) | Cross-Platform Iced 0.14 (`sys2rust-iced`) |
-| :---: | :---: |
-| ![sys2rust Win32 GUI](docs/screenshots/sys2rust-win32.png) | ![sys2rust Iced GUI](docs/screenshots/sys2rust-iced.png) |
+| Cross-Platform Iced 0.14 (`sys2rust-iced`) |
+| :---: |
+| ![sys2rust Iced GUI](docs/screenshots/sys2rust-iced.png) |
 <!-- GUAP-ALPHA-END -->
 
 **`sys2rust`** is a 100% pure-Rust 48-tool Windows process/ETW, hardware/SMBIOS/ACPI firmware, shell/registry extension, and PE32/PE32+/ECMA-335 `.NET` inspection suite built on [`guap-kit`](https://github.com/TitanHold/guap-kit):
-1. **`sys2rust-win32`** (**WinSafe `0.0.29`**) — Native zero-GPU Win32 virtual list console (`LVS_OWNERDATA`, ComCtl v6, Per-Monitor DPI v2).
-2. **`sys2rust-iced`** (**Iced `0.14`**) — Cross-platform retained-mode GUI (pure-Rust `tiny-skia` software renderer).
-3. **`sys2rust`** — Unified `clap 4.6` CLI (`proc`, `hw`, `shell`, `pe`, `mcp`, `gui`, `action`, `list`, `diag`) with `--offline` fixtures, `GuapQuery` filtering, and `guap-export` Merkle custody reports.
-4. **`sys2rust-mcp`** — Policy-gated JSON-RPC 2.0 (`2024-11-05`) `stdio` MCP server exposing **70 tools** (**48** read-only `TableProvider`s + **22** policy-gated mutating `ActionCommand`s), with pre-execution JSON Schema validation, `capabilities.experimental.guapRollback = true`, **16** compensating `guap/rollback` handlers (**6** irreversible actions fail closed), and `--rollback-dir <PATH>` snapshot persistence.
+1. **`sys2rust-iced`** (**Iced `0.14`**) — Cross-platform retained-mode GUI (pure-Rust `tiny-skia` CPU software renderer; zero GPU driver requirement).
+2. **`sys2rust`** — Unified `clap 4.6` CLI (`proc`, `hw`, `shell`, `pe`, `mcp`, `gui`, `action`, `list`, `diag`) with `--offline` fixtures, `GuapQuery` filtering, and `guap-export` Merkle custody reports.
+3. **`sys2rust-mcp`** — Policy-gated JSON-RPC 2.0 (`2024-11-05`) `stdio` MCP server exposing **70 tools** (**48** read-only `TableProvider`s + **22** policy-gated mutating `ActionCommand`s), with pre-execution JSON Schema validation, `capabilities.experimental.guapRollback = true`, **16** compensating `guap/rollback` handlers (**6** irreversible actions fail closed), and `--rollback-dir <PATH>` snapshot persistence.
 
 ---
 
@@ -63,8 +62,7 @@ sys2rust/
     ├── sys2rust-report/        # guap-export integration across 7 formats + SHA-256/512 Merkle CustodyManifest
     ├── sys2rust-mcp/           # Policy-gated MCP JSON-RPC 2.0 stdio server (`sys2rust-mcp`, 70 endpoints)
     ├── sys2rust-cli/           # Unified CLI (`sys2rust`)
-    ├── sys2rust-win32/         # Native Win32 GUI (`sys2rust-win32`, ComCtl v6)
-    └── sys2rust-iced/          # Cross-platform Iced 0.14 GUI (`sys2rust-iced`)
+    └── sys2rust-iced/          # Cross-platform Iced 0.14 (`tiny-skia`) GUI (`sys2rust-iced`)
 ```
 
 ---
@@ -151,7 +149,7 @@ sys2rust/
 
 ---
 
-## Usage Examples (CLI, Dual GUI & MCP)
+## Usage Examples (CLI, Iced GUI & MCP)
 
 ```powershell
 # Inspect catalog & host privilege readiness
@@ -171,9 +169,9 @@ sys2rust --offline shell privacy-audit --format json
 # Dry-run vs policy-gated action execution
 sys2rust --dry-run-only --dry-run action --id shell_privacy_audit_clean --args '{"categories":["Temp"]}'
 
-# Launch GUIs or MCP server
-sys2rust gui              # Native Win32 GUI (sys2rust-win32)
-sys2rust gui --iced       # Cross-platform Iced 0.14 GUI (sys2rust-iced)
+# Launch Iced GUI or MCP server
+sys2rust gui              # Cross-platform Iced 0.14 GUI (sys2rust-iced)
+sys2rust gui --iced       # Compatibility alias for sys2rust-iced
 sys2rust mcp --tools      # Dump all 70 MCP schemas (48 read-only + 22 mutating)
 sys2rust mcp              # Start ReadOnlyOnly JSON-RPC 2.0 stdio server (see mcp.json)
 sys2rust-mcp --offline --allow-mutating --rollback-dir ./rollbacks  # Standalone MCP with persisted RollbackSnapshots
@@ -196,7 +194,7 @@ Browse the full [`sys2rust` Project Wiki](https://github.com/TitanHold/sys2rust/
 - [Architecture](https://github.com/TitanHold/sys2rust/wiki/Architecture)
 - [System Diagnostics, PE & 48-Tool Matrix](https://github.com/TitanHold/sys2rust/wiki/System-Diagnostics-PE-and-48-Tool-Matrix)
 - [CLI Reference](https://github.com/TitanHold/sys2rust/wiki/CLI-Reference)
-- [Dual-GUI Guide (Win32 & Iced)](https://github.com/TitanHold/sys2rust/wiki/Dual-GUI-Guide)
+- [GUI Guide (Iced 0.14)](https://github.com/TitanHold/sys2rust/wiki/Dual-GUI-Guide)
 - [GUI Framework Decision & Comparison](https://github.com/TitanHold/sys2rust/wiki/GUI-Framework-Decision-and-Comparison)
 - [MCP Server Guide](https://github.com/TitanHold/sys2rust/wiki/MCP-Server-Guide)
 - [Reports & Forensic Exports](https://github.com/TitanHold/sys2rust/wiki/Reports-and-Forensic-Exports)

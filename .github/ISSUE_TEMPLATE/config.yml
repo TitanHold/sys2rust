@@ -5,4 +5,4 @@ contact_links:
     about: Please report security vulnerabilities privately rather than in public issues. See SECURITY.md.
   - name: Documentation Wiki
     url: https://github.com/TitanHold/sys2rust/wiki
-    about: Browse architecture, CLI reference, dual-GUI guide, and MCP server docs.
+    about: Browse architecture, CLI reference, GUI guide, and MCP server docs.
