@@ -113,7 +113,7 @@ fn send_desktop_message_timeout(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
             lparam,
             SMTO_ABORTIFHUNG,
             DESKTOP_SEND_TIMEOUT_MS,
-            Some(&mut msg_res),
+            Some(&raw mut msg_res),
         )
     };
     if ok.0 != 0 {
@@ -302,39 +302,41 @@ fn query_file_ver(path: &str) -> (String, String, String, String, String, String
         );
     }
     let wide = wide_z(path);
-    // SAFETY: Queries PE version resource size and reads into 8-byte aligned `AlignedBuf`, then copies verified interior UTF-16 strings via `read_u16_from_ptr`.
-    unsafe {
-        let mut h = 0u32;
-        let sz = GetFileVersionInfoSizeW(PCWSTR(wide.as_ptr()), Some(&mut h));
-        if sz == 0 {
-            return Default::default();
-        }
-        let mut buf = AlignedBuf::zeroed(sz as usize);
-        if GetFileVersionInfoW(PCWSTR(wide.as_ptr()), Some(0), sz, buf.as_mut_ptr().cast()).is_err() {
-            return Default::default();
-        }
-        let fetch = |key: &str| -> String {
-            let sub = wide_z(&format!(r"\StringFileInfo\040904b0\{key}"));
-            let mut ptr: *mut c_void = std::ptr::null_mut();
-            let mut len = 0u32;
-            if VerQueryValueW(buf.as_ptr().cast(), PCWSTR(sub.as_ptr()), &mut ptr, &mut len).as_bool()
-                && len > 0
-                && let Some(units) = buf.read_u16_from_ptr(ptr, len as usize)
-            {
-                wchar_z_to_string(&units)
-            } else {
-                String::new()
-            }
-        };
-        (
-            fetch("FileDescription"),
-            fetch("ProductName"),
-            fetch("FileVersion"),
-            fetch("CompanyName"),
-            fetch("OriginalFilename"),
-            fetch("InternalName"),
-        )
+    let mut h = 0u32;
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `h` is writable stack storage.
+    let sz = unsafe { GetFileVersionInfoSizeW(PCWSTR(wide.as_ptr()), Some(&raw mut h)) };
+    if sz == 0 {
+        return Default::default();
     }
+    let mut buf = AlignedBuf::zeroed(sz as usize);
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `buf` has `sz` writable bytes.
+    if unsafe { GetFileVersionInfoW(PCWSTR(wide.as_ptr()), Some(0), sz, buf.as_mut_ptr().cast()) }.is_err() {
+        return Default::default();
+    }
+    let fetch = |key: &str| -> String {
+        let sub = wide_z(&format!(r"\StringFileInfo\040904b0\{key}"));
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let mut len = 0u32;
+        // SAFETY: `buf` holds a valid version resource block, `sub` is NUL-terminated, and `ptr`/`len` are stack out-vars.
+        let ok =
+            unsafe { VerQueryValueW(buf.as_ptr().cast(), PCWSTR(sub.as_ptr()), &raw mut ptr, &raw mut len) }.as_bool();
+        if ok
+            && len > 0
+            && let Some(units) = buf.read_u16_from_ptr(ptr, len as usize)
+        {
+            wchar_z_to_string(&units)
+        } else {
+            String::new()
+        }
+    };
+    (
+        fetch("FileDescription"),
+        fetch("ProductName"),
+        fetch("FileVersion"),
+        fetch("CompanyName"),
+        fetch("OriginalFilename"),
+        fetch("InternalName"),
+    )
 }
 
 fn map_reg_err(operation: &'static str, err: std::io::Error) -> Sys2RustError {
@@ -356,89 +358,95 @@ fn verify_authenticode_status(path: &str, company_hint: &str) -> String {
         return String::new();
     }
     let wide = wide_z(path);
-    // SAFETY: `file_info` and `wt_data` are initialized on this stack frame with exact `cbStruct`, `wide` outlives `WinVerifyTrust`, and `WTD_STATEACTION_CLOSE` frees WinTrust state immediately.
-    unsafe {
-        let mut file_info = WINTRUST_FILE_INFO {
-            cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
-            pcwszFilePath: PCWSTR(wide.as_ptr()),
-            hFile: Default::default(),
-            pgKnownSubject: std::ptr::null_mut(),
-        };
-        let mut wt_data = WINTRUST_DATA {
-            cbStruct: size_of::<WINTRUST_DATA>() as u32,
-            dwUIChoice: WTD_UI_NONE,
-            fdwRevocationChecks: WTD_REVOKE_NONE,
-            dwUnionChoice: WTD_CHOICE_FILE,
-            Anonymous: WINTRUST_DATA_0 { pFile: &mut file_info },
-            dwStateAction: WTD_STATEACTION_VERIFY,
-            ..std::mem::zeroed()
-        };
-        let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-        let status = WinVerifyTrust(HWND::default(), &mut action, (&raw mut wt_data).cast());
-        wt_data.dwStateAction = WTD_STATEACTION_CLOSE;
-        let _ = WinVerifyTrust(HWND::default(), &mut action, (&raw mut wt_data).cast());
+    let mut file_info = WINTRUST_FILE_INFO {
+        cbStruct: u32::try_from(size_of::<WINTRUST_FILE_INFO>()).expect("struct size fits u32"),
+        pcwszFilePath: PCWSTR(wide.as_ptr()),
+        hFile: Default::default(),
+        pgKnownSubject: std::ptr::null_mut(),
+    };
+    // SAFETY: `WINTRUST_DATA` is a Win32 C union/struct valid when zero-initialized.
+    let mut wt_data: WINTRUST_DATA = unsafe { std::mem::zeroed() };
+    wt_data.cbStruct = u32::try_from(size_of::<WINTRUST_DATA>()).expect("struct size fits u32");
+    wt_data.dwUIChoice = WTD_UI_NONE;
+    wt_data.fdwRevocationChecks = WTD_REVOKE_NONE;
+    wt_data.dwUnionChoice = WTD_CHOICE_FILE;
+    wt_data.Anonymous = WINTRUST_DATA_0 {
+        pFile: &raw mut file_info,
+    };
+    wt_data.dwStateAction = WTD_STATEACTION_VERIFY;
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    // SAFETY: `file_info`, `wt_data`, and `action` are initialized on this stack frame and `wide` outlives the call.
+    let status = unsafe { WinVerifyTrust(HWND::default(), &raw mut action, (&raw mut wt_data).cast()) };
+    wt_data.dwStateAction = WTD_STATEACTION_CLOSE;
+    // SAFETY: Closes the WinTrust state opened above.
+    let _ = unsafe { WinVerifyTrust(HWND::default(), &raw mut action, (&raw mut wt_data).cast()) };
 
-        if status == 0 {
-            if !company_hint.is_empty() {
-                format!("Verified ({company_hint})")
-            } else {
-                "Verified (Authenticode)".to_string()
-            }
-        } else if status as u32 == 0x800B_0100 {
-            "Unsigned".to_string()
+    if status == 0 {
+        if !company_hint.is_empty() {
+            format!("Verified ({company_hint})")
         } else {
-            format!("Untrusted ({:#010x})", status as u32)
+            "Verified (Authenticode)".to_string()
         }
+    } else if status.cast_unsigned() == 0x800B_0100 {
+        "Unsigned".to_string()
+    } else {
+        format!("Untrusted ({:#010x})", status.cast_unsigned())
     }
 }
 
 fn find_desktop_listview() -> Option<HWND> {
-    // SAFETY: Queries Explorer `Progman`/`WorkerW` -> `SHELLDLL_DefView` -> `SysListView32` window handles using NUL-terminated UTF-16 class strings and synchronous `EnumWindows`.
-    unsafe {
-        let progman_w = wide_z("Progman");
-        let defview_w = wide_z("SHELLDLL_DefView");
-        let listview_w = wide_z("SysListView32");
+    let progman_w = wide_z("Progman");
+    let defview_w = wide_z("SHELLDLL_DefView");
+    let listview_w = wide_z("SysListView32");
 
-        if let Ok(progman) = FindWindowW(PCWSTR(progman_w.as_ptr()), None)
-            && let Ok(defview) = FindWindowExW(Some(progman), None, PCWSTR(defview_w.as_ptr()), None)
-            && let Ok(listview) = FindWindowExW(Some(defview), None, PCWSTR(listview_w.as_ptr()), None)
-        {
-            return Some(listview);
+    // SAFETY: `progman_w` is NUL-terminated UTF-16.
+    if let Ok(progman) = unsafe { FindWindowW(PCWSTR(progman_w.as_ptr()), None) } {
+        // SAFETY: `progman` is a valid HWND and `defview_w` is NUL-terminated UTF-16.
+        if let Ok(defview) = unsafe { FindWindowExW(Some(progman), None, PCWSTR(defview_w.as_ptr()), None) } {
+            // SAFETY: `defview` is a valid HWND and `listview_w` is NUL-terminated UTF-16.
+            if let Ok(listview) = unsafe { FindWindowExW(Some(defview), None, PCWSTR(listview_w.as_ptr()), None) } {
+                return Some(listview);
+            }
         }
+    }
 
-        struct WorkerSearch {
-            found: Option<HWND>,
-            defview_w: Vec<u16>,
-            listview_w: Vec<u16>,
-        }
+    struct WorkerSearch {
+        found: Option<HWND>,
+        defview_w: Vec<u16>,
+        listview_w: Vec<u16>,
+    }
 
-        // SAFETY: Win32 `WNDENUMPROC` callback invoked synchronously by `EnumWindows` with `lparam` pointing to stack `WorkerSearch`.
-        unsafe extern "system" fn enum_workerw_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            // SAFETY: `lparam.0` points to `search` on `find_desktop_listview`'s stack frame and `cls` is a 64-u16 stack buffer.
-            unsafe {
-                let state = &mut *(lparam.0 as *mut WorkerSearch);
-                let mut cls = [0u16; 64];
-                let len = GetClassNameW(hwnd, &mut cls);
-                let cls_name = String::from_utf16_lossy(&cls[..len.max(0) as usize]);
-                if cls_name == "WorkerW"
-                    && let Ok(defview) = FindWindowExW(Some(hwnd), None, PCWSTR(state.defview_w.as_ptr()), None)
-                    && let Ok(listview) = FindWindowExW(Some(defview), None, PCWSTR(state.listview_w.as_ptr()), None)
-                {
+    // SAFETY: Win32 `WNDENUMPROC` callback invoked synchronously by `EnumWindows` with `lparam` pointing to stack `WorkerSearch`.
+    unsafe extern "system" fn enum_workerw_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam.0` points to `search` on `find_desktop_listview`'s stack frame.
+        let state = unsafe { &mut *(lparam.0 as *mut WorkerSearch) };
+        let mut cls = [0u16; 64];
+        // SAFETY: `hwnd` is a valid window handle and `cls` is a writable 64-`u16` stack buffer.
+        let len = unsafe { GetClassNameW(hwnd, &mut cls) };
+        let cls_name = String::from_utf16_lossy(&cls[..usize::try_from(len.max(0)).unwrap_or(0)]);
+        if cls_name == "WorkerW" {
+            // SAFETY: `hwnd` is a valid HWND and `state.defview_w` is NUL-terminated UTF-16.
+            if let Ok(defview) = unsafe { FindWindowExW(Some(hwnd), None, PCWSTR(state.defview_w.as_ptr()), None) } {
+                // SAFETY: `defview` is a valid HWND and `state.listview_w` is NUL-terminated UTF-16.
+                let maybe_listview =
+                    unsafe { FindWindowExW(Some(defview), None, PCWSTR(state.listview_w.as_ptr()), None) };
+                if let Ok(listview) = maybe_listview {
                     state.found = Some(listview);
                     return BOOL(0);
                 }
-                BOOL(1)
             }
         }
-
-        let mut search = WorkerSearch {
-            found: None,
-            defview_w,
-            listview_w,
-        };
-        let _ = EnumWindows(Some(enum_workerw_cb), LPARAM((&raw mut search) as isize));
-        search.found
+        BOOL(1)
     }
+
+    let mut search = WorkerSearch {
+        found: None,
+        defview_w,
+        listview_w,
+    };
+    // SAFETY: `enum_workerw_cb` runs synchronously within `EnumWindows` while `search` lives on this stack frame.
+    let _ = unsafe { EnumWindows(Some(enum_workerw_cb), LPARAM((&raw mut search) as isize)) };
+    search.found
 }
 
 impl ShellBackend for LiveWin32ShellBackend {
@@ -551,59 +559,62 @@ impl ShellBackend for LiveWin32ShellBackend {
 
     fn list_msi(&self) -> Sys2RustResult<Vec<MsiPackageItem>> {
         let mut out = Vec::new();
-        // SAFETY: `code_buf` is a 39-u16 GUID buffer as required by `MsiEnumProductsExW`, and `MsiGetProductInfoExW` writes bounded UTF-16 strings into 512-u16 `buf`.
-        unsafe {
-            let mut idx = 0u32;
-            loop {
-                let mut code_buf = [0u16; 39];
-                let mut ctx = MSIINSTALLCONTEXT::default();
-                let rc = MsiEnumProductsExW(
+        let mut idx = 0u32;
+        loop {
+            let mut code_buf = [0u16; 39];
+            let mut ctx = MSIINSTALLCONTEXT::default();
+            // SAFETY: `code_buf` is a 39-u16 GUID buffer and `ctx` is writable stack storage.
+            let rc = unsafe {
+                MsiEnumProductsExW(
                     None,
                     None,
-                    MSIINSTALLCONTEXT_ALL.0 as u32,
+                    MSIINSTALLCONTEXT_ALL.0.cast_unsigned(),
                     idx,
                     Some(&mut code_buf),
-                    Some(&mut ctx),
+                    Some(&raw mut ctx),
                     None,
                     None,
-                );
-                if rc != 0 {
-                    break;
-                }
-                idx += 1;
-                let prod_code = wchar_z_to_string(&code_buf);
-                let get_prop = |prop: &str| -> String {
-                    let prop_w = wide_z(prop);
-                    let mut buf = [0u16; 512];
-                    let mut len = buf.len() as u32;
-                    let r = MsiGetProductInfoExW(
+                )
+            };
+            if rc != 0 {
+                break;
+            }
+            idx += 1;
+            let prod_code = wchar_z_to_string(&code_buf);
+            let get_prop = |prop: &str| -> String {
+                let prop_w = wide_z(prop);
+                let mut buf = [0u16; 512];
+                let mut len = u32::try_from(buf.len()).expect("512 fits u32");
+                // SAFETY: `code_buf` and `prop_w` are NUL-terminated UTF-16 buffers, and `buf` has `len` writable `u16`s.
+                let r = unsafe {
+                    MsiGetProductInfoExW(
                         PCWSTR(code_buf.as_ptr()),
                         None,
                         ctx,
                         PCWSTR(prop_w.as_ptr()),
                         Some(PWSTR(buf.as_mut_ptr())),
-                        Some(&mut len),
-                    );
-                    if r == 0 {
-                        String::from_utf16_lossy(&buf[..len as usize])
-                    } else {
-                        String::new()
-                    }
+                        Some(&raw mut len),
+                    )
                 };
-                out.push(MsiPackageItem {
-                    package_name: get_prop("InstalledProductName"),
-                    product_code: prod_code,
-                    version: get_prop("VersionString"),
-                    vendor: get_prop("Publisher"),
-                    install_date: get_prop("InstallDate"),
-                    local_package_msi: get_prop("LocalPackage"),
-                    install_source: get_prop("InstallSource"),
-                    files_count: 0,
-                    registry_entries_count: 0,
-                });
-                if out.len() >= 512 {
-                    break;
+                if r == 0 {
+                    String::from_utf16_lossy(&buf[..len as usize])
+                } else {
+                    String::new()
                 }
+            };
+            out.push(MsiPackageItem {
+                package_name: get_prop("InstalledProductName"),
+                product_code: prod_code,
+                version: get_prop("VersionString"),
+                vendor: get_prop("Publisher"),
+                install_date: get_prop("InstallDate"),
+                local_package_msi: get_prop("LocalPackage"),
+                install_source: get_prop("InstallSource"),
+                files_count: 0,
+                registry_entries_count: 0,
+            });
+            if out.len() >= 512 {
+                break;
             }
         }
         Ok(out)
@@ -999,75 +1010,80 @@ impl ShellBackend for LiveWin32ShellBackend {
     fn list_desktop_icons(&self) -> Sys2RustResult<Vec<DesktopIconItem>> {
         // Strictly NO cross-process memory write: uses VirtualAllocEx + LVM_GETITEMPOSITION + ReadProcessMemory!
         let mut out = Vec::new();
-        // SAFETY: Allocates a `size_of::<POINT>()` read-write buffer in Explorer via `VirtualAllocEx`, queries positions via `SendMessageTimeoutW`, reads back `POINT` via `ReadProcessMemory`, and frees/closes via RAII guards (disarming `VirtualFreeEx` on timeout).
-        unsafe {
-            let Some(listview) = find_desktop_listview() else {
-                return Ok(out);
-            };
+        let Some(listview) = find_desktop_listview() else {
+            return Ok(out);
+        };
 
-            let count = match send_desktop_message_timeout(listview, LVM_GETITEMCOUNT, WPARAM(0), LPARAM(0)) {
-                Ok(n) => (n as isize).max(0) as usize,
-                Err(_) => 0,
-            };
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(listview, Some(&mut pid));
-            if pid == 0 || count == 0 {
-                return Ok(out);
-            }
+        let count = match send_desktop_message_timeout(listview, LVM_GETITEMCOUNT, WPARAM(0), LPARAM(0)) {
+            Ok(n) => usize::try_from(n.cast_signed().max(0)).unwrap_or(0),
+            Err(_) => 0,
+        };
+        let mut pid = 0u32;
+        // SAFETY: `listview` is a valid HWND and `pid` is writable stack storage.
+        let _ = unsafe { GetWindowThreadProcessId(listview, Some(&raw mut pid)) };
+        if pid == 0 || count == 0 {
+            return Ok(out);
+        }
 
-            let Ok(h_proc_raw) = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ, false, pid) else {
-                return Ok(out);
-            };
-            let h_proc = OwnedHandleGuard(h_proc_raw);
-            let remote_pt = VirtualAllocEx(
+        // SAFETY: Requests read/VM-op access to `pid` for reading Explorer icon coordinates.
+        let Ok(h_proc_raw) = (unsafe { OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ, false, pid) }) else {
+            return Ok(out);
+        };
+        let h_proc = OwnedHandleGuard(h_proc_raw);
+        // SAFETY: `h_proc.0` is an open handle with `PROCESS_VM_OPERATION` and allocates `size_of::<POINT>()` bytes.
+        let remote_pt = unsafe {
+            VirtualAllocEx(
                 h_proc.0,
                 None,
                 size_of::<POINT>(),
                 MEM_COMMIT | MEM_RESERVE,
                 PAGE_READWRITE,
-            );
-            if !remote_pt.is_null() {
-                let mut remote_alloc = OwnedRemoteAlloc {
-                    process: h_proc.0,
-                    addr: remote_pt,
-                };
-                let now = Utc::now();
-                for idx in 0..count.min(256) {
-                    match send_desktop_message_timeout(
-                        listview,
-                        LVM_GETITEMPOSITION,
-                        WPARAM(idx),
-                        LPARAM(remote_pt as isize),
-                    ) {
-                        Ok(msg_res) if msg_res != 0 => {
-                            let mut pt = POINT::default();
-                            let mut read_n = 0usize;
-                            if ReadProcessMemory(
+            )
+        };
+        if !remote_pt.is_null() {
+            let mut remote_alloc = OwnedRemoteAlloc {
+                process: h_proc.0,
+                addr: remote_pt,
+            };
+            let now = Utc::now();
+            for idx in 0..count.min(256) {
+                match send_desktop_message_timeout(
+                    listview,
+                    LVM_GETITEMPOSITION,
+                    WPARAM(idx),
+                    LPARAM(remote_pt as isize),
+                ) {
+                    Ok(msg_res) if msg_res != 0 => {
+                        let mut pt = POINT::default();
+                        let mut read_n = 0usize;
+                        // SAFETY: `h_proc.0` is open, `remote_pt` is a valid remote `POINT` allocation, and `pt` is writable stack storage.
+                        if unsafe {
+                            ReadProcessMemory(
                                 h_proc.0,
                                 remote_pt,
                                 (&raw mut pt).cast(),
                                 size_of::<POINT>(),
-                                Some(&mut read_n),
+                                Some(&raw mut read_n),
                             )
-                            .is_ok()
-                            {
-                                out.push(DesktopIconItem {
-                                    icon_name: format!("DesktopIcon_{idx}"),
-                                    x: pt.x,
-                                    y: pt.y,
-                                    monitor: "Primary".to_string(),
-                                    profile_name: "LiveExplorer".to_string(),
-                                    saved_at: now,
-                                });
-                            }
                         }
-                        Ok(_) => {}
-                        Err(timed_out) => {
-                            if timed_out {
-                                remote_alloc.disarm();
-                            }
-                            break;
+                        .is_ok()
+                        {
+                            out.push(DesktopIconItem {
+                                icon_name: format!("DesktopIcon_{idx}"),
+                                x: pt.x,
+                                y: pt.y,
+                                monitor: "Primary".to_string(),
+                                profile_name: "LiveExplorer".to_string(),
+                                saved_at: now,
+                            });
                         }
+                    }
+                    Ok(_) => {}
+                    Err(timed_out) => {
+                        if timed_out {
+                            remote_alloc.disarm();
+                        }
+                        break;
                     }
                 }
             }
@@ -1341,19 +1357,19 @@ impl ShellBackend for LiveWin32ShellBackend {
 
         let app_w = wide_z(&parsed.application);
         let mut cmd_w = wide_z(&parsed.command_line);
-        // SAFETY: Passes explicit NUL-terminated `lpApplicationName` (`app_w`) to prevent `CreateProcessW` unquoted-path
-        // whitespace hijacking (`C:\Program.exe`), paired with mutable NUL-terminated `cmd_w`, initialized `STARTUPINFOW`,
-        // and immediate `CloseHandle` on `pi.hThread` and `pi.hProcess`.
-        unsafe {
-            let mut si: STARTUPINFOW = std::mem::zeroed();
-            si.cb = size_of::<STARTUPINFOW>() as u32;
-            let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
-            let flags = if quiet {
-                CREATE_NO_WINDOW
-            } else {
-                PROCESS_CREATION_FLAGS(0)
-            };
-            if let Err(e) = CreateProcessW(
+        // SAFETY: `STARTUPINFOW` is a POD C struct valid when zero-initialized.
+        let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+        si.cb = u32::try_from(size_of::<STARTUPINFOW>()).expect("struct size fits u32");
+        // SAFETY: `PROCESS_INFORMATION` is a POD C struct valid when zero-initialized.
+        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        let flags = if quiet {
+            CREATE_NO_WINDOW
+        } else {
+            PROCESS_CREATION_FLAGS(0)
+        };
+        // SAFETY: Passes explicit NUL-terminated `app_w` (`lpApplicationName`), mutable `cmd_w`, and stack `si`/`pi`.
+        let create_res = unsafe {
+            CreateProcessW(
                 PCWSTR(app_w.as_ptr()),
                 Some(PWSTR(cmd_w.as_mut_ptr())),
                 None,
@@ -1362,28 +1378,29 @@ impl ShellBackend for LiveWin32ShellBackend {
                 flags,
                 None,
                 None,
-                &si,
-                &mut pi,
-            ) {
-                let code = e.code().0 as u32;
-                if code == 5 || code == 0x8007_0005 || code == 740 || code == 0x8007_02E4 {
-                    return Err(Sys2RustError::PermissionDenied {
-                        operation: "CreateProcessW(RunUninstall)",
-                        detail: e.message(),
-                        hint: "Run elevated as Administrator".to_string(),
-                    });
-                }
-                return Err(Sys2RustError::OsError {
-                    api: "CreateProcessW(RunUninstall)",
-                    code,
-                    message: e.message(),
+                &raw const si,
+                &raw mut pi,
+            )
+        };
+        if let Err(e) = create_res {
+            let code = e.code().0.cast_unsigned();
+            if code == 5 || code == 0x8007_0005 || code == 740 || code == 0x8007_02E4 {
+                return Err(Sys2RustError::PermissionDenied {
+                    operation: "CreateProcessW(RunUninstall)",
+                    detail: e.message(),
+                    hint: "Run elevated as Administrator".to_string(),
                 });
             }
-            let _h_process = OwnedHandleGuard(pi.hProcess);
-            let _h_thread = OwnedHandleGuard(pi.hThread);
-            let pid = pi.dwProcessId;
-            Ok(format!("launched uninstaller for '{display_name}' (pid={pid})"))
+            return Err(Sys2RustError::OsError {
+                api: "CreateProcessW(RunUninstall)",
+                code,
+                message: e.message(),
+            });
         }
+        let _h_process = OwnedHandleGuard(pi.hProcess);
+        let _h_thread = OwnedHandleGuard(pi.hThread);
+        let pid = pi.dwProcessId;
+        Ok(format!("launched uninstaller for '{display_name}' (pid={pid})"))
     }
 
     fn toggle_shellex(&self, clsid: &str, enable: bool, dry_run: bool) -> Sys2RustResult<String> {
@@ -1749,8 +1766,12 @@ impl ShellBackend for LiveWin32ShellBackend {
         };
         let mut applied = 0usize;
         for (idx, icon) in icons.iter().take(limit).enumerate() {
-            let x = (icon.x as i16) as u16 as isize;
-            let y = (icon.y as i16) as u16 as isize;
+            let x = i16::try_from(icon.x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)))
+                .expect("clamped fits i16")
+                .cast_unsigned() as isize;
+            let y = i16::try_from(icon.y.clamp(i32::from(i16::MIN), i32::from(i16::MAX)))
+                .expect("clamped fits i16")
+                .cast_unsigned() as isize;
             let lparam = (y << 16) | (x & 0xFFFF);
             match send_desktop_message_timeout(listview, LVM_SETITEMPOSITION, WPARAM(idx), LPARAM(lparam)) {
                 Ok(msg_res) if msg_res != 0 => applied += 1,
@@ -1807,8 +1828,12 @@ impl ShellBackend for LiveWin32ShellBackend {
         };
         let mut applied = 0usize;
         for (idx, icon) in icons.iter().take(limit).enumerate() {
-            let x = (icon.x as i16) as u16 as isize;
-            let y = (icon.y as i16) as u16 as isize;
+            let x = i16::try_from(icon.x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)))
+                .expect("clamped fits i16")
+                .cast_unsigned() as isize;
+            let y = i16::try_from(icon.y.clamp(i32::from(i16::MIN), i32::from(i16::MAX)))
+                .expect("clamped fits i16")
+                .cast_unsigned() as isize;
             let lparam = (y << 16) | (x & 0xFFFF);
             match send_desktop_message_timeout(listview, LVM_SETITEMPOSITION, WPARAM(idx), LPARAM(lparam)) {
                 Ok(msg_res) if msg_res != 0 => applied += 1,

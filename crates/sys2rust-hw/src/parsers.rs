@@ -484,7 +484,7 @@ pub fn parse_acpi_table(raw: &[u8]) -> Sys2RustResult<FirmwareTableEntry> {
         });
     }
     let sig = String::from_utf8_lossy(&raw[0..4]).to_string();
-    let len = read_u32_le(raw, 4).unwrap_or(raw.len() as u32) as usize;
+    let len = read_u32_le(raw, 4).unwrap_or_else(|| u32::try_from(raw.len()).unwrap_or(u32::MAX)) as usize;
     let rev = u32::from(raw[8]);
     let checksum_valid = verify_acpi_checksum(raw);
     let oem_id = String::from_utf8_lossy(&raw[10..16])

@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 sys2rust-core.workspace = true
+sys2rust-os.workspace = true
 sys2rust-proc.workspace = true
 sys2rust-hw.workspace = true
 sys2rust-shell.workspace = true

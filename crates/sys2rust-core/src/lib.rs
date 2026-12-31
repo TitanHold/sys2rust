@@ -1,4 +1,4 @@
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 pub mod aligned_buf;
 pub mod binary;
@@ -11,9 +11,7 @@ pub mod traits;
 
 pub use aligned_buf::{AlignedBuf, AlignedU16Buf};
 pub use config::Sys2RustConfig;
-pub use diag::{
-    AvailabilityReport, ElevationStatus, PrivilegeInfo, check_availability, check_elevation, enable_se_debug_privilege,
-};
+pub use diag::{AvailabilityReport, ElevationStatus, PrivilegeInfo};
 pub use error::{Sys2RustError, Sys2RustResult};
 pub use fs_guard::{ensure_regular_non_symlink, read_regular_text_bounded};
 pub use logging::init_logging;

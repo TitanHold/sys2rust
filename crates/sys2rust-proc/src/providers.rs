@@ -878,7 +878,11 @@ impl ActionCommand for ProcTerminateAction {
             .and_then(|v| u32::try_from(v).ok())
             .ok_or_else(|| McpToolError::InvalidParams("missing valid integer 'pid'".to_string()))?;
         validate_mutating_target_pid(pid)?;
-        let exit_code = args.get("exit_code").and_then(Value::as_u64).unwrap_or(1) as u32;
+        let exit_code = args
+            .get("exit_code")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(1);
 
         let proc_info = self
             .backend

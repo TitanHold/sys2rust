@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/sys2rust-core",
+    "crates/sys2rust-os",
     "crates/sys2rust-proc",
     "crates/sys2rust-hw",
     "crates/sys2rust-shell",
@@ -30,6 +31,7 @@ guap-gui-iced = { path = "../guap-kit/crates/guap-gui-iced" }
 guap-mcp = { path = "../guap-kit/crates/guap-mcp" }
 
 sys2rust-core = { path = "crates/sys2rust-core" }
+sys2rust-os = { path = "crates/sys2rust-os" }
 sys2rust-proc = { path = "crates/sys2rust-proc" }
 sys2rust-hw = { path = "crates/sys2rust-hw" }
 sys2rust-shell = { path = "crates/sys2rust-shell" }
@@ -55,6 +57,8 @@ ctrlc = "3.5"
 tempfile = "3.27"
 walkdir = "2.5"
 embed-resource = "3.0"
+zerocopy = { version = "0.8.63", features = ["derive"] }
+proptest = "1.12.0"
 
 [profile.release]
 opt-level = 3
@@ -63,5 +67,13 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+ptr_as_ptr = "deny"
+borrow_as_ptr = "deny"
+cast_possible_truncation = "warn"
