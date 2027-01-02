@@ -25,6 +25,7 @@ fn main() -> anyhow::Result<()> {
         app_title: "sys2rust — Windows System, Shell & PE Console (Iced)".to_string(),
         dark_mode: true,
         window_size: (1360.0, 820.0),
+        forensic_clipboard_locked: false,
     };
     run_iced_suite(suite_cfg, wiring.providers).map_err(|e| anyhow::anyhow!("Iced GUI error: {e}"))
 }
